@@ -57,6 +57,27 @@ The injector validates the target architecture, loads the DLL with
 `Launch.classLoader`, defines the classes, registers the native bridge, and
 calls `ClientBootstrap.init()`.
 
+## Other injectors
+
+`NyxwarePayload.dll` has no exported functions. It starts its work in
+`DllMain` when an injector loads it with `LoadLibrary`. Any standard 64-bit
+injector that uses `LoadLibrary` (for example `CreateRemoteThread` +
+`LoadLibrary`, Xenos, Process Hacker, or Cheat Engine) can load it.
+
+The following must match:
+
+* **Target process:** the 64-bit `javaw.exe` that runs Minecraft 1.8.9 with
+  Forge. Do not inject into the launcher or into another Java process.
+* **Injector type:** use standard `LoadLibrary` injection. Do not use manual
+  mapping or reflective loaders. The DLL unloads itself with
+  `FreeLibraryAndExitThread`, which needs a module that was loaded with
+  `LoadLibrary`.
+* **Timing:** the DLL waits up to 60 seconds for `jvm.dll` and
+  `Launch.classLoader`. If you inject too early or into the wrong process, the
+  bootstrap fails.
+* **Log:** `NyxwarePayload.log` is written next to the DLL file. Check it if
+  another injector fails.
+
 ## Self-destruct
 
 Hold **Right Shift** and press **End** in game. The handler runs on the client
