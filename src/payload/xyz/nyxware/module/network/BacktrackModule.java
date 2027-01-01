@@ -27,6 +27,7 @@ import net.minecraft.world.World;
 import net.minecraftforge.client.event.RenderWorldLastEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import xyz.nyxware.client.Chat;
+import xyz.nyxware.client.Legit;
 import xyz.nyxware.module.Category;
 import xyz.nyxware.module.Module;
 import xyz.nyxware.module.ModuleManager;
@@ -53,6 +54,7 @@ public class BacktrackModule extends Module {
     public static BacktrackModule instance;
     public static SliderSetting latency;
     public static ButtonSetting showServerPosition;
+    public static ButtonSetting legit;
 
     public static volatile boolean holding;
     public static volatile EntityLivingBase target;
@@ -73,6 +75,11 @@ public class BacktrackModule extends Module {
     public void link() {
         latency = (SliderSetting) ModuleManager.setting(this, "Latency");
         showServerPosition = (ButtonSetting) ModuleManager.setting(this, "Render server pos");
+        legit = (ButtonSetting) ModuleManager.setting(this, "Legit");
+    }
+
+    private static boolean legitOn() {
+        return legit != null && legit.isToggled();
     }
 
     @Override
@@ -152,6 +159,7 @@ public class BacktrackModule extends Module {
 
     private static void releaseDue() {
         List<Packet<?>> due = null;
+        boolean empty;
         long now = System.currentTimeMillis();
         synchronized (LOCK) {
             Iterator<Map.Entry<Packet<?>, Long>> iterator = queued.entrySet().iterator();
@@ -166,6 +174,11 @@ public class BacktrackModule extends Module {
                 due.add(entry.getKey());
                 iterator.remove();
             }
+            empty = queued.isEmpty();
+        }
+        if (empty) {
+            holding = false;
+            ghost = null;
         }
         if (due != null) {
             replay(due);
@@ -174,6 +187,14 @@ public class BacktrackModule extends Module {
 
     private static void queue(Packet<?> packet) {
         long max = latency == null ? 0L : (long) latency.getInput();
+        if (max > 0L && legitOn()) {
+            // Legit: short delay only, close to a normal ping change.
+            max = Math.min(120L, Math.max(1L, Math.round((double) max * 0.75)));
+            // Sometimes do not delay at all, like a normal hit.
+            if (random.nextDouble() < 0.25) {
+                max = 0L;
+            }
+        }
         long wait = max <= 0L ? 0L : (long) random.nextInt((int) max + 1);
         long releaseAt = System.currentTimeMillis() + wait;
         synchronized (LOCK) {
@@ -185,7 +206,11 @@ public class BacktrackModule extends Module {
             queued.put(packet, releaseAt);
         }
         holding = true;
-        if (showServerPosition != null && showServerPosition.isToggled()
+        Minecraft client = mc();
+        // Entity creation must run on the client thread. onUpdate creates the
+        // ghost later if this call comes from the network thread.
+        if (client != null && client.func_152345_ab()
+                && showServerPosition != null && showServerPosition.isToggled()
                 && ghost == null && target != null) {
             makeGhost();
         }
@@ -237,6 +262,14 @@ public class BacktrackModule extends Module {
         return best;
     }
 
+    /** Called once per player tick from TickDriver; Module.onUpdate has no caller in Hooks. */
+    public static void tickDriver() {
+        BacktrackModule module = instance;
+        if (module != null && module.isEnabled()) {
+            module.onUpdate();
+        }
+    }
+
     @Override
     public void onUpdate() {
         Minecraft mc = mc();
@@ -263,6 +296,10 @@ public class BacktrackModule extends Module {
             serverX = found.field_70165_t;
             serverY = found.field_70163_u;
             serverZ = found.field_70161_v;
+        }
+        if (holding && ghost == null && target != null
+                && showServerPosition != null && showServerPosition.isToggled()) {
+            makeGhost();
         }
         if (holding && target != null && !targetValid(mc, target)) {
             flush();
@@ -343,6 +380,9 @@ public class BacktrackModule extends Module {
         double oldDist = rayDistance(current, serverX, serverY, serverZ);
         double newDist = rayDistance(current, nx, ny, nz);
         boolean delay = newDist > oldDist + 0.001;
+        if (delay && legitOn() && random.nextDouble() < 0.20) {
+            delay = false;
+        }
         if (delay) {
             serverX = nx;
             serverY = ny;

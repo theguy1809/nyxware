@@ -10,6 +10,7 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.network.INetHandler;
 import net.minecraft.network.Packet;
 import net.minecraft.network.play.server.S12PacketEntityVelocity;
+import xyz.nyxware.client.Legit;
 import xyz.nyxware.module.Category;
 import xyz.nyxware.module.Module;
 import xyz.nyxware.module.ModuleManager;
@@ -38,11 +39,11 @@ public class KnockbackDelayModule extends Module {
     public static SliderSetting groundDelay;
     public static ButtonSetting waterCheck;
 
-    private static long releaseTime;
-    private static long lastHitTime;
-    private static int groundTicks;
-    private static EntityPlayer target;
-    private static boolean replaying;
+    private static volatile long releaseTime;
+    private static volatile long lastHitTime;
+    private static volatile int groundTicks;
+    private static volatile EntityPlayer target;
+    private static volatile boolean replaying;
 
     public KnockbackDelayModule(int key) {
         super("Knockback Delay", Category.combat, key);
@@ -81,10 +82,24 @@ public class KnockbackDelayModule extends Module {
 
     @Override
     public void onDisable() {
+        List<Packet<?>> due;
         synchronized (LOCK) {
+            due = new ArrayList<Packet<?>>(held);
             held.clear();
         }
-        replaying = false;
+        // Replay the held packets so none are lost when the module turns off.
+        replaying = true;
+        try {
+            for (Packet<?> packet : due) {
+                try {
+                    PacketUtils.receive(packet);
+                } catch (Throwable ignored) {
+                    // A broken replay must never stop the game loop.
+                }
+            }
+        } finally {
+            replaying = false;
+        }
     }
 
     @Override
@@ -155,11 +170,21 @@ public class KnockbackDelayModule extends Module {
         if (System.currentTimeMillis() - lastHitTime <= 475L) {
             return false;
         }
-        if (target == null || !shouldDelay(mc.field_71439_g)) {
+        if (!shouldDelay(mc.field_71439_g)) {
             return false;
         }
         long delay = groundTicks < 3 ? (long) airDelay.getInput()
                 : (long) groundDelay.getInput();
+        if (delay > 0L && Legit.on(instance)) {
+            // Legit: let some knockback through, keep the rest short and
+            // uneven so it looks like normal latency.
+            if (random.nextDouble() < 0.20) {
+                delay = 0L;
+            } else {
+                delay = Math.round(delay * Legit.spread(0.25));
+                delay = Math.min(Math.max(1L, delay), 75L);
+            }
+        }
         if (delay <= 0L) {
             return false;
         }

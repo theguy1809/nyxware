@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Pack the Nyxware client classes + the bootstrap into nyxware_classes.hpp.
 
-* Only xyz/nyxware/** is taken from the client jar.
-* Mixin implementation classes are skipped; the three accessor interfaces
-  (IEntityPlayerSP, IMinecraft, IPlayerControllerMP) are retained because the
-  ordinary client classes reference them.
+* xyz/nyxware/** (including the mixin implementation classes) and the
+  SpongePowered Mixin runtime (org/spongepowered/asm/**) are taken from the
+  client jar, so ClientBootstrap can boot Mixin at runtime and transform
+  classes that load after injection.
 * Superclasses, interfaces and enclosing classes are emitted before their
   subclasses, so DefineClass can link every type on first definition.
 * Every class body is XOR-encoded with a per-class key and written as a C
@@ -104,14 +104,12 @@ def main():
             n = info.filename
             if not n.endswith('.class'):
                 continue
-            if not n.startswith('xyz/'):
+            if not (n.startswith('xyz/') or n.startswith('org/spongepowered/asm/')):
                 continue
-            if n.startswith('org/spongepowered/'):
+            if n.startswith('org/spongepowered/asm/mixin/transformer/debug/'):
+                # Debug decompiler needs Fernflower, which is not on the game
+                # classpath; Mixin loads it by reflection only on demand.
                 continue
-            if n.startswith('xyz/nyxware/mixin/'):
-                base = n[len('xyz/nyxware/mixin/'):]
-                if base.startswith('Mixin'):
-                    continue
             entries[n] = z.read(info)
     for root, dirs, files in os.walk(bootstrap_dir):
         for f in files:

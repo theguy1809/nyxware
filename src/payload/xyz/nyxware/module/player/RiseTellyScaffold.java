@@ -184,6 +184,7 @@ public final class RiseTellyScaffold {
         this.target = null;
         this.face = null;
         this.aimPoint = null;
+        this.packetBusy = false;
     }
 
     private static boolean ok() {
@@ -379,6 +380,7 @@ public final class RiseTellyScaffold {
         if (physicalJump) {
             AxisAlignedBB bounds = this.player.func_174813_aQ();
             int top = MathHelper.func_76128_c(this.player.field_70163_u) - 1;
+            search:
             for (int y = top; y >= top - 1; --y) {
                 for (int x = MathHelper.func_76128_c(bounds.field_72340_a + 0.001); x <= MathHelper.func_76128_c(bounds.field_72336_d - 0.001); ++x) {
                     for (int z = MathHelper.func_76128_c(bounds.field_72339_c + 0.001); z <= MathHelper.func_76128_c(bounds.field_72334_f - 0.001); ++z) {
@@ -386,7 +388,7 @@ public final class RiseTellyScaffold {
                             continue;
                         }
                         this.keptY = y + 1;
-                        break;
+                        break search;
                     }
                 }
             }

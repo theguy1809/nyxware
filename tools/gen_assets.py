@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate MemoryAssets.java from a client jar (assets/ tree only).
+"""Generate MemoryAssets.java from a client jar (assets/ tree, mixin config and services).
 
 The payload must remain a single in-memory class set.  This tool embeds every
 resource as chunked Base64 string literals (each chunk stays well below the
@@ -42,9 +42,23 @@ def main():
     with zipfile.ZipFile(jar_path, 'r') as z:
         for info in z.infolist():
             name = info.filename
-            if not name.startswith('assets/') or name.endswith('/'):
+            if name.endswith('/'):
+                continue
+            if not (name.startswith('assets/')
+                    or name in ('clickgui.mixins.json', 'clickgui.refmap.json')
+                    or name.startswith('META-INF/services/')):
                 continue
             entries[name] = z.read(info)
+    # The payload is injected after Minecraft has started, so some mixin
+    # targets (Minecraft, EntityRenderer, FontRenderer, ...) are already
+    # loaded.  A required config would throw MixinTargetAlreadyLoadedException
+    # during preparation and disable every mixin.  Non-required lets Mixin skip
+    # those targets and still apply to classes loaded after injection.
+    if 'clickgui.mixins.json' in entries:
+        import json
+        config = json.loads(entries['clickgui.mixins.json'].decode('utf-8'))
+        config['required'] = False
+        entries['clickgui.mixins.json'] = json.dumps(config, indent=2).encode('utf-8')
     names = sorted(entries)
     lines = []
     lines.append('package xyz.nyxware.inject;')

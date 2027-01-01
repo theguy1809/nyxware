@@ -15,6 +15,7 @@ import net.minecraftforge.fml.common.FMLCommonHandler;
 import net.minecraftforge.fml.common.eventhandler.EventBus;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.InputEvent;
+import net.minecraftforge.fml.common.gameevent.TickEvent;
 import org.lwjgl.input.Keyboard;
 
 /**
@@ -44,6 +45,17 @@ public final class ClientBootstrap {
     private static Object keystrokesInstance;
     private static ClientBootstrap keyListener;
     private static boolean selfDestructKeyHeld;
+    private static Field hurtTimeField;
+    private static Method hurtCamMethod;
+    private static Object hurtCamSavedPlayer;
+    private static int hurtCamSavedTime;
+    private static volatile Class<?> checkedPlayerClass;
+    private static volatile boolean playerMixinPresent;
+    private static volatile Method hooksOnUpdate;
+    private static Method fallbackRestoreMethod;
+    private static Method fallbackRotationMethod;
+    private static Method fallbackInputMethod;
+    private static boolean preUpdateFallbackLogged;
 
     private ClientBootstrap() {
     }
@@ -96,6 +108,10 @@ public final class ClientBootstrap {
         }
         try {
             payloadLoader = ClientBootstrap.class.getClassLoader();
+            if (!gameClassLoaded("net.minecraft.client.Minecraft")) {
+                startInitRetry();
+                return;
+            }
             final Minecraft mc = Minecraft.getMinecraft();
             if (mc == null) {
                 startInitRetry();
@@ -123,7 +139,8 @@ public final class ClientBootstrap {
             public void run() {
                 for (int i = 0; i < 240 && !shutdownStarted; i++) {
                     try {
-                        if (Minecraft.getMinecraft() != null) {
+                        if (gameClassLoaded("net.minecraft.client.Minecraft")
+                                && Minecraft.getMinecraft() != null) {
                             init();
                             return;
                         }
@@ -143,6 +160,28 @@ public final class ClientBootstrap {
         thread.start();
     }
 
+    /**
+     * True when the game classloader has already loaded this class.  Avoids
+     * touching Minecraft classes before the game itself does (the smoke JVM
+     * has no Minecraft instance).
+     */
+    private static boolean gameClassLoaded(String name) {
+        try {
+            Class<?> launchClass = Class.forName("net.minecraft.launchwrapper.Launch", true,
+                    ClientBootstrap.class.getClassLoader());
+            Object loaderObj = launchClass.getField("classLoader").get(null);
+            if (loaderObj == null) {
+                return false;
+            }
+            Field cachedField = loaderObj.getClass().getDeclaredField("cachedClasses");
+            cachedField.setAccessible(true);
+            java.util.Map<?, ?> cached = (java.util.Map<?, ?>) cachedField.get(loaderObj);
+            return cached != null && cached.containsKey(name);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private static void initializeOnMainThread() {
         synchronized (LOCK) {
             if (initialized || shutdownStarted) {
@@ -153,8 +192,16 @@ public final class ClientBootstrap {
                 log("initializing on thread " + Thread.currentThread().getName());
 
                 MemoryResources.install();
-                configureStorage();
 
+                step("Mixin bootstrap", new Task() {
+                    @Override
+                    public void run() throws Throwable {
+                        bootstrapRuntimeMixins();
+                    }
+                });
+                // Configure storage only after Mixin is ready, so no payload
+                // class is defined before the Mixin transformer is active.
+                configureStorage();
                 step("ModuleManager.init", new Task() {
                     @Override
                     public void run() throws Throwable {
@@ -285,6 +332,7 @@ public final class ClientBootstrap {
         synchronized (LOCK) {
             try {
                 log("self-destruct requested");
+                restoreHurtCam();
                 disableAllModules();
                 unbindHotkeys();
                 closePayloadScreens();
@@ -299,6 +347,228 @@ public final class ClientBootstrap {
                 NativeBridge.requestUnload();
             }
         }
+    }
+
+    /**
+     * Boots the bundled SpongePowered Mixin runtime after injection.  The
+     * Mixin transformer is registered on LaunchClassLoader, so every game
+     * class loaded after this point (EntityPlayerSP, NetworkManager, the
+     * movement classes, ...) gets the normal client hooks.  Classes that were
+     * already loaded before injection cannot be transformed; injecting at the
+     * main menu before joining a world covers all gameplay hooks.
+     */
+    private static void bootstrapRuntimeMixins() throws Throwable {
+        boolean booted = false;
+        MemoryResources.prepareMixinAccess();
+        // The Mixin runtime is defined in the game classloader (the loader of
+        // Launch and LaunchClassLoader), the same loader LaunchClassLoader
+        // delegates excluded org.spongepowered.asm.* packages to.
+        Class<?> launchClass = Class.forName("net.minecraft.launchwrapper.Launch", true, payloadLoader);
+        ClassLoader mixinLoader = launchClass.getClassLoader();
+        if (mixinLoader == null) {
+            mixinLoader = ClassLoader.getSystemClassLoader();
+        }
+        try {
+            Class<?> boot = Class.forName("org.spongepowered.asm.launch.MixinBootstrap", true, mixinLoader);
+            boot.getMethod("init").invoke(null);
+            booted = true;
+        } catch (Throwable t) {
+            logError("MixinBootstrap.init failed", t);
+        }
+        Class<?> envClass = Class.forName("org.spongepowered.asm.mixin.MixinEnvironment", true, mixinLoader);
+        Class<?> sideClass = Class.forName("org.spongepowered.asm.mixin.MixinEnvironment$Side", true, mixinLoader);
+        Object env = envClass.getMethod("getDefaultEnvironment").invoke(null);
+        Object clientSide = enumConstant(sideClass, "CLIENT");
+        envClass.getMethod("setSide", sideClass).invoke(env, clientSide);
+        Class<?> mixins = Class.forName("org.spongepowered.asm.mixin.Mixins", true, mixinLoader);
+        mixins.getMethod("addConfiguration", String.class)
+                .invoke(null, "clickgui.mixins.json");
+        Class<?> phaseClass = Class.forName("org.spongepowered.asm.mixin.MixinEnvironment$Phase", true, mixinLoader);
+        Method gotoPhase = envClass.getDeclaredMethod("gotoPhase", phaseClass);
+        gotoPhase.setAccessible(true);
+        Object defaultPhase = phaseClass.getField("DEFAULT").get(null);
+        gotoPhase.invoke(null, defaultPhase);
+        boolean playerLoaded = false;
+        try {
+            Object loaderObj = launchClass.getField("classLoader").get(null);
+            if (loaderObj != null) {
+                Field cachedField = loaderObj.getClass().getDeclaredField("cachedClasses");
+                cachedField.setAccessible(true);
+                java.util.Map<?, ?> cached = (java.util.Map<?, ?>) cachedField.get(loaderObj);
+                playerLoaded = cached != null && cached.containsKey(
+                        "net.minecraft.client.entity.EntityPlayerSP");
+            }
+        } catch (Throwable ignored) {
+            // The advisory log must never stop the bootstrap.
+        }
+        log("Mixin runtime ready (booted=" + booted + ", player=" +
+                (playerLoaded ? "already loaded; restart and inject at main menu" : "will be transformed on join") + ")");
+        if (!booted) {
+            throw new IllegalStateException("Mixin bootstrap did not complete");
+        }
+    }
+
+    /**
+     * Sprint, Scaffold, KillAura and the other pre-update modules are driven
+     * by Hooks.onUpdate(), which MixinEntityPlayerSP injects into
+     * EntityPlayerSP.onUpdate().  If EntityPlayerSP was already loaded when
+     * the client was injected, that Mixin is skipped.  This Forge tick event
+     * runs on the same path (before onLivingUpdate) and calls the hook only
+     * when the Mixin handler is missing from the player class.
+     */
+    @SubscribeEvent
+    public void onPlayerTick(TickEvent.PlayerTickEvent event) {
+        try {
+            if (event.phase != TickEvent.Phase.START) {
+                return;
+            }
+            if (!initialized || shutdownStarted) {
+                return;
+            }
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc == null || event.player == null
+                    || (Object) event.player != (Object) mc.thePlayer) {
+                return;
+            }
+            if (playerMixinPresent(event.player.getClass())) {
+                return;
+            }
+            Method hook = hooksOnUpdate;
+            if (hook == null) {
+                hook = cls("xyz.nyxware.hook.Hooks").getMethod("onUpdate");
+                hooksOnUpdate = hook;
+            }
+            if (!preUpdateFallbackLogged) {
+                preUpdateFallbackLogged = true;
+                log("EntityPlayerSP Mixin missing; pre-update hook runs from PlayerTickEvent");
+            }
+            invokeFallback(fallbackRestoreMethod, "restoreFallbackRotation", 1);
+            hook.invoke(null);
+            invokeFallback(fallbackRotationMethod, "applyFallbackRotation", 2);
+            invokeFallback(fallbackInputMethod, "installFallbackMovementInput", 3);
+        } catch (Throwable ignored) {
+            // Never break the player tick.
+        }
+    }
+
+    /** Calls a TickDriver fallback method after the tick event registered it. */
+    private static void invokeFallback(Method cached, String name, int slot) throws Throwable {
+        Method method = cached;
+        if (method == null) {
+            method = cls("xyz.nyxware.client.TickDriver").getMethod(name);
+            if (slot == 1) {
+                fallbackRestoreMethod = method;
+            } else if (slot == 2) {
+                fallbackRotationMethod = method;
+            } else {
+                fallbackInputMethod = method;
+            }
+        }
+        method.invoke(null);
+    }
+
+    private static boolean playerMixinPresent(Class<?> playerClass) {
+        if (checkedPlayerClass == playerClass) {
+            return playerMixinPresent;
+        }
+        boolean found = false;
+        try {
+            for (Method method : playerClass.getDeclaredMethods()) {
+                if (method.getName().startsWith("handler$clickgui$onUpdate")) {
+                    found = true;
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        playerMixinPresent = found;
+        checkedPlayerClass = playerClass;
+        return found;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Object enumConstant(Class<?> enumClass, String name) {
+        return Enum.valueOf((Class) enumClass, name);
+    }
+
+    /**
+     * NoHurtCam fallback for EntityRenderer, which is already loaded when the
+     * client is injected and therefore cannot receive its Mixin.  Hiding the
+     * local player's hurtTime while a frame is rendered removes the camera
+     * wobble (and damage tint); the value is restored right after the frame.
+     */
+    @SubscribeEvent
+    public void onRenderTick(TickEvent.RenderTickEvent event) {
+        try {
+            if (event.phase == TickEvent.Phase.START) {
+                restoreHurtCam();
+                if (!noHurtCamActive()) {
+                    return;
+                }
+                Minecraft mc = Minecraft.getMinecraft();
+                if (mc == null || mc.thePlayer == null) {
+                    return;
+                }
+                Field field = hurtTimeField(mc.thePlayer);
+                if (field == null) {
+                    return;
+                }
+                int hurt = field.getInt(mc.thePlayer);
+                if (hurt > 0) {
+                    hurtCamSavedPlayer = mc.thePlayer;
+                    hurtCamSavedTime = hurt;
+                    field.setInt(mc.thePlayer, 0);
+                }
+            } else {
+                restoreHurtCam();
+            }
+        } catch (Throwable ignored) {
+            // Never break the render loop.
+        }
+    }
+
+    private static boolean noHurtCamActive() {
+        try {
+            if (hurtCamMethod == null) {
+                Class<?> camera = cls("xyz.nyxware.module.render.CameraModules");
+                hurtCamMethod = camera.getMethod("hurtCam");
+            }
+            Object value = hurtCamMethod.invoke(null);
+            return value instanceof Float && ((Float) value).floatValue() != 14.0f;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static Field hurtTimeField(Object player) {
+        if (hurtTimeField == null) {
+            Class<?> type = player.getClass();
+            while (type != null && hurtTimeField == null) {
+                try {
+                    Field field = type.getDeclaredField("field_70737_aN");
+                    field.setAccessible(true);
+                    hurtTimeField = field;
+                } catch (NoSuchFieldException e) {
+                    type = type.getSuperclass();
+                }
+            }
+        }
+        return hurtTimeField;
+    }
+
+    private static void restoreHurtCam() {
+        if (hurtCamSavedPlayer == null) {
+            return;
+        }
+        try {
+            Field field = hurtTimeField(hurtCamSavedPlayer);
+            if (field != null) {
+                field.setInt(hurtCamSavedPlayer, hurtCamSavedTime);
+            }
+        } catch (Throwable ignored) {
+        }
+        hurtCamSavedPlayer = null;
+        hurtCamSavedTime = 0;
     }
 
     private static void register(Object listener) {
@@ -489,6 +759,17 @@ public final class ClientBootstrap {
             keystrokesInstance = null;
             keyListener = null;
             selfDestructKeyHeld = false;
+            hurtTimeField = null;
+            hurtCamMethod = null;
+            hurtCamSavedPlayer = null;
+            hurtCamSavedTime = 0;
+            checkedPlayerClass = null;
+            playerMixinPresent = false;
+            hooksOnUpdate = null;
+            fallbackRestoreMethod = null;
+            fallbackRotationMethod = null;
+            fallbackInputMethod = null;
+            preUpdateFallbackLogged = false;
             log("static references cleared");
         } catch (Throwable t) {
             logError("static reference cleanup failed", t);

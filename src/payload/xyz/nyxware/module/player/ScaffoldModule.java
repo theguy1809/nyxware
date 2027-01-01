@@ -34,6 +34,7 @@ import org.lwjgl.input.Mouse;
 
 import xyz.nyxware.client.Hypixel;
 import xyz.nyxware.client.Irc;
+import xyz.nyxware.client.Legit;
 import xyz.nyxware.client.Overlay;
 import xyz.nyxware.event.MotionEvent;
 import xyz.nyxware.module.Category;
@@ -106,6 +107,7 @@ public class ScaffoldModule extends Module {
     public static ButtonSetting slowOnEnable;
     public static ButtonSetting slowSpeedPotion;
     public static ButtonSetting tower;
+    public static ButtonSetting legit;
     private static boolean speedKeptY;
     public static Rotation rotation;
     public static FakeRotation fakeRotation;
@@ -188,6 +190,7 @@ public class ScaffoldModule extends Module {
         slowSpeedPotion = (ButtonSetting) ModuleManager.setting(this, "Slow speed potion");
         tower = (ButtonSetting) ModuleManager.setting(this, "Tower");
         spoofItem = (ButtonSetting) ModuleManager.setting(this, "Spoof item");
+        legit = (ButtonSetting) ModuleManager.setting(this, "Legit");
         this.riseTelly.link();
         this.guiUpdate();
     }
@@ -239,7 +242,9 @@ public class ScaffoldModule extends Module {
 
     @SubscribeEvent
     public void onMouse(MouseEvent e) {
-        if (!(e.buttonstate && e.button >= 0 && this.isEnabled() && active && ScaffoldModule.mc.field_71462_r == null)) {
+        if (!(e.buttonstate && e.button >= 0 && this.isEnabled()
+                && (active || (this.mode() == 1 && this.riseTelly.active()))
+                && ScaffoldModule.mc.field_71462_r == null)) {
             return;
         }
         int keyCode = e.button - 100;
@@ -323,13 +328,12 @@ public class ScaffoldModule extends Module {
     public void guiUpdate() {
         boolean rise = this.mode() == 1;
         boolean classic = !rise;
-        for (Setting setting : this.getSettings()) {
-            // settings stay visible; Rise Telly settings are hidden in Classic mode
-        }
         if (!classic) {
             this.riseTelly.visible(true);
             return;
         }
+        // Rise Telly settings are hidden in Classic mode.
+        this.riseTelly.visible(false);
         rotation = Rotation.values()[(int) rotationSetting.getInput()];
         fakeRotation = FakeRotation.values()[(int) fakeRotationSetting.getInput()];
         fastScaffold = FastScaffold.values()[(int) (rightHeld ? fastScaffoldRmbSetting.getInput() : fastScaffoldSetting.getInput())];
@@ -1222,9 +1226,15 @@ public class ScaffoldModule extends Module {
         if (r != null) {
             aimYaw = r[0];
             aimPitch = r[1];
+            if (ScaffoldModule.legitOn()) {
+                aimYaw += (float) Legit.jitter(0.6);
+                aimPitch += (float) Legit.jitter(0.35);
+            }
         }
         if (rotation == Rotation.Smooth && lastPlaced != null && PlayerUtils.groundTicks <= 3L) {
-            smoothLimit = 35.0f + (float) (1.0 * Math.random());
+            smoothLimit = ScaffoldModule.legitOn()
+                    ? 12.0f + (float) (5.0 * Math.random())
+                    : 35.0f + (float) (1.0 * Math.random());
             smoothAt = System.currentTimeMillis();
             float f3 = MathHelper.func_76142_g(aimYaw - lastYaw);
             if (Math.abs(f3) > smoothLimit) {
@@ -1345,6 +1355,10 @@ public class ScaffoldModule extends Module {
         return (float) ((double) a + (double) (b - a) * Math.random());
     }
 
+    private static boolean legitOn() {
+        return legit != null && legit.isToggled();
+    }
+
     @Override
     public void onPreUpdate() {
         if (!this.isEnabled()) {
@@ -1441,7 +1455,9 @@ public class ScaffoldModule extends Module {
 
     @Override
     public boolean onSendPacket(Packet<?> packet) {
-        this.riseTelly.sent(packet);
+        if (this.mode() == 1) {
+            this.riseTelly.sent(packet);
+        }
         return true;
     }
 

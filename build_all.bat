@@ -51,12 +51,13 @@ if errorlevel 1 goto :failed
 echo [2/11] Compiling build tools
 if exist "%BUILD%\tools" rmdir /s /q "%BUILD%\tools"
 mkdir "%BUILD%\tools"
-"%NYXWARE_JDK%\bin\javac.exe" -cp "%ASM_CP%" -d "%BUILD%\tools" ^
+"%NYXWARE_JDK%\bin\javac.exe" -cp "%ASM_CP%;%ROOT%\lib\gson-2.2.4.jar" -d "%BUILD%\tools" ^
   "%ROOT%\tools\RemapToSrg.java" ^
   "%ROOT%\tools\LinkCheck.java" ^
   "%ROOT%\tools\MakeForgeOverlay.java" ^
   "%ROOT%\tools\RebrandJar.java" ^
-  "%ROOT%\tools\PatchClient.java"
+  "%ROOT%\tools\PatchClient.java" ^
+  "%ROOT%\tools\ModuleCheck.java"
 if errorlevel 1 goto :failed
 
 echo [3/11] Rebranding the client jar and publicizing listeners
@@ -88,15 +89,37 @@ if exist "%BUILD%\classes-srg" rmdir /s /q "%BUILD%\classes-srg"
 "%NYXWARE_JDK%\bin\java.exe" -cp "%BUILD%\tools;%ASM_CP%" RemapToSrg "%BUILD%\classes" "%BUILD%\classes-srg" "%ROOT%\lib\mc-srg.jar" "%ROOT%\lib\methods.csv" "%ROOT%\lib\fields.csv"
 if errorlevel 1 goto :failed
 
-echo [7/11] Compiling clutch module replacement
+echo [7/11] Compiling payload module replacements
 if exist "%BUILD%\payload-classes" rmdir /s /q "%BUILD%\payload-classes"
 mkdir "%BUILD%\payload-classes"
 "%NYXWARE_JDK%\bin\javac.exe" -source 8 -target 8 -encoding UTF-8 -cp "%BUILD%\nyxware-client.jar;%ROOT%\lib\forge-srg.jar;%ROOT%\lib\mc-srg.jar;%ROOT%\lib\runtime\authlib-1.5.21.jar;%ROOT%\lib\runtime\lwjgl-2.9.4-nightly-20150209.jar" -d "%BUILD%\payload-classes" ^
   "%ROOT%\src\payload\xyz\nyxware\client\Clutch.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\TickDriver.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\Legit.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\Compat.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\BlockData.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\BlockPathSearchStrategy.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\ClutchLadderPlanner.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\ClutchPlacementPathUtils.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\ClutchPlacementSearchStrategy.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\ClutchSearchPlanner.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\ClutchSim.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\client\clutch\PlacementTarget.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\combat\KnockbackDelayModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\combat\AutoBlockModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\combat\KillAuraModule.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\network\BacktrackModule.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\network\BlinkModule.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\network\FakeLagModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\player\AntiVoidModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\movement\FallbackMovementInput.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\movement\Jump45Module.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\movement\SprintModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\other\ChatBypassModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\other\NameHiderModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\player\AutoToolModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\player\ClutchModule.java" ^
+  "%ROOT%\src\payload\xyz\nyxware\module\render\FullbrightModule.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\player\ScaffoldModule.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\player\RiseTellyScaffold.java" ^
   "%ROOT%\src\payload\xyz\nyxware\module\player\RiseScaffoldSearch.java" ^
@@ -129,6 +152,10 @@ set "LC_CP=%ROOT%\lib\mc-srg.jar;%ROOT%\lib\forge-srg.jar;%ROOT%\lib\launchwrapp
 for %%J in ("%ROOT%\lib\runtime\*.jar") do set "LC_CP=!LC_CP!;%%~fJ"
 set "LC_CP=!LC_CP!;%BUILD%\forge-overlay.jar"
 "%NYXWARE_JDK%\bin\java.exe" -cp "%BUILD%\tools;%ASM_CP%" LinkCheck "%BUILD%\nyxware-patched.jar" "%BUILD%\classes-srg" "!LC_CP!"
+if errorlevel 1 goto :failed
+
+echo [10b/12] Checking module settings against modules.json
+"%NYXWARE_JDK%\bin\java.exe" -cp "%BUILD%\tools;%ASM_CP%;%ROOT%\lib\gson-2.2.4.jar" ModuleCheck "%BUILD%\nyxware-patched.jar"
 if errorlevel 1 goto :failed
 
 echo [11/11] Verifying PE architecture and embedded payload

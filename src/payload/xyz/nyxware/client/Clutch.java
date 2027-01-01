@@ -1,1262 +1,1081 @@
 package xyz.nyxware.client;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedList;
-import java.util.List;
-import java.util.Map;
 import java.util.Set;
-
+import java.util.Stack;
+import java.util.Vector;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockLadder;
+import net.minecraft.block.BlockVine;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.item.ItemBlock;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.BlockPos;
+import net.minecraft.util.EnumFacing;
+import net.minecraft.util.MathHelper;
+import net.minecraft.util.MovingObjectPosition;
+import net.minecraft.util.Vec3;
+import net.minecraft.world.World;
+import xyz.nyxware.client.clutch.BlockData;
+import xyz.nyxware.client.clutch.ClutchLadderPlanner;
+import xyz.nyxware.client.clutch.ClutchPlacementPathUtils;
+import xyz.nyxware.client.clutch.ClutchPlacementSearchStrategy;
+import xyz.nyxware.client.clutch.ClutchSearchPlanner;
+import xyz.nyxware.client.clutch.ClutchSim;
+import xyz.nyxware.client.clutch.PlacementTarget;
 import xyz.nyxware.module.Module;
 import xyz.nyxware.module.ModuleManager;
 import xyz.nyxware.module.setting.ButtonSetting;
 import xyz.nyxware.module.setting.Setting;
 import xyz.nyxware.module.setting.SliderSetting;
+import xyz.nyxware.util.KeyUtils;
+import xyz.nyxware.util.PlayerUtils;
+import xyz.nyxware.util.RotationManager;
+import xyz.nyxware.util.RotationUtils;
 
 /**
- * Clutch, a standalone port of the classic clutch module behaviour.
+ * Clutch module, ported from reference source (gg.reference.module.blatant.Clutch) and its
+ * clutch package. It predicts the landing spot with a 1.8.9 falling simulation,
+ * then builds a placement path from nearby blocks / a ladder rescue and places
+ * the blocks while smoothly aiming at the support faces.
  *
- * The original module cannot run here: it needs its own framework, native
- * bridge and bytecode injection.  This class carries the module behaviour over
- * to the Nyxware payload: it keeps the same settings, predicts the fall with a
- * simulated player tick, searches a block placement path, executes the placements
- * with rotation control, and falls back to a ladder rescue.
- *
- * Called every frame by xyz.nyxware.client.RenderDispatcher#tick; the module only
- * runs its own logic at 20 ticks per second.
+ * The logic runs once per player tick from RenderDispatcher#onRenderTick. The
+ * silent aim rotation is handed to the rotation manager through ClutchModule.
  */
 public final class Clutch {
+    // reference source setting names
+    private static final String S_ON_VOID = "On void";
+    private static final String S_ON_LETHAL = "On lethal fall";
+    private static final String S_ON_BLOCKS = "On more than x blocks";
+    private static final String S_BLOCKS = "Blocks";
+    private static final String S_SPEED = "Speed";
+    private static final String S_SILENT = "Silent aim";
+    private static final String S_STAIRCASE = "Allow staircase up";
+    private static final String S_FAIL_DELAY = "Fail delay";
+    private static final String S_SHOW_COUNT = "Show block count";
+    private static final String S_LIMIT = "Limit blocks";
+    private static final String S_MAX = "Max blocks";
+    private static final String S_RETURN_SLOT = "Return to last slot";
+    private static final String S_RETURN_DELAY = "Return delay";
+    private static final String S_RESET_ANGLE = "Reset angle";
+    private static final String S_RESET_DELAY = "Reset angle delay";
+    private static final String S_BLACKLIST = "Blacklist";
+    private static final String S_HELD_WHITELIST = "Held whitelist";
+    private static final String S_AUTO_LADDER = "Auto ladder";
+    private static final String S_LEGIT = "Legit";
 
-    private static final String MODULE = "Clutch";
-    private static final String SET_ON_VOID = "On void";
-    private static final String SET_ON_LETHAL = "On lethal fall";
-    private static final String SET_ON_BLOCKS = "On more than x blocks";
-    private static final String SET_MIN_BLOCKS = "Min blocks";
-    private static final String SET_MAX_BLOCKS = "Max blocks";
-    private static final String SET_RETURN_SLOT = "Return to slot";
-    private static final String SET_RESET_ANGLE = "Reset angle";
-    private static final String SET_ROT_SMOOTHING = "Rotation smoothing";
-    private static final String SET_MAX_PLACED = "Max placed";
-    private static final String SET_PLACE_COOLDOWN = "Place cooldown";
-    private static final String SET_DEBUG = "Debug logging";
-    private static final String SET_AUTO_LADDER = "Auto ladder";
-    private static final String SET_SILENT_AIM = "Silent aim";
-    private static final String SET_STAIRCASE = "Allow staircase up";
-    private static final String SET_LIMIT_BLOCKS = "Limit blocks";
-    private static final String SET_FAIL_DELAY = "Fail delay";
-    private static final String SET_RETURN_DELAY = "Return delay";
-    private static final String SET_RESET_DELAY = "Reset angle delay";
-    private static final String SET_SPEED = "Speed";
-    private static final String SET_BLACKLIST = "Blacklist";
-    private static final String SET_WHITELIST = "Held whitelist";
-
-    private static final int DOWN = 0;
-    private static final int UP = 1;
-    private static final int NORTH = 2;
-    private static final int SOUTH = 3;
-    private static final int WEST = 4;
-    private static final int EAST = 5;
-
-    private static final int[][] FACING = {
-            {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}
+    private static final int[] PREFERRED_BLOCK_IDS = {
+            35, 1, 5, 159, 179, 172, 121, 49, 89, 41, 42, 57, 133, 152, 20, 45, 98, 4, 3, 2,
+            7, 13, 14, 15, 16, 73, 82, 87, 88, 110, 112, 114, 129, 156, 168, 169, 173
     };
 
-    private static final float WIDTH = 0.6F;
-    private static final float HEIGHT = 1.8F;
-    private static final double REACH = 4.5D;
-    private static final double EYE_HEIGHT = 1.62D;
-    private static final int MAX_FAILURES = 12;
-    private static final int TICK_MS = 50;
-    private static final int SEARCH_RADIUS = 4;
-    private static final int SEARCH_DEPTH = 40;
-    private static final int PREDICT_TICKS = 120;
+    private static final java.util.Random rng = new java.util.Random();
 
-    private static final String[] DEFAULT_BLACKLIST = {
-            "Dispenser", "Note Block", "Cobweb", "TNT", "Monster Spawner", "Enchantment Table",
-            "Jukebox", "Melon", "Command Block", "Anvil", "Glass Pane", "Iron Bars", "Ice",
-            "Packed Ice", "Beacon", "Rail", "Ladder", "Snow", "Chest", "Torch", "Lever",
-            "Button", "Cactus", "Carpet", "Sapling", "Cake", "Bed", "Door", "Furnace"
-    };
+    private static EntityPlayerSP sessionPlayer;
+    private static World sessionWorld;
+    private static int lastTick = Integer.MIN_VALUE;
+    private static boolean errorLogged;
 
-    private static final String[] PREFERRED_BLOCKS = {
-            "Wool", "Stone", "Wood Planks", "Red Sandstone", "Stained Clay", "End Stone", "Obsidian"
-    };
-
-    private static boolean resolved;
-    private static boolean available;
-
-    private static Class<?> mcClass;
-    private static Method getMinecraft;
-    private static Field thePlayer;
-    private static Field theWorld;
-    private static Field currentScreen;
-    private static Field playerController;
-    private static Field posX;
-    private static Field posY;
-    private static Field posZ;
-    private static Field motionX;
-    private static Field motionY;
-    private static Field motionZ;
-    private static Field onGround;
-    private static Field rotationYaw;
-    private static Field rotationPitch;
-    private static Field inventory;
-    private static Field currentItem;
-    private static Field fallDistance;
-    private static Field isInWater;
-    private static Field sneaking;
-    private static Field moveForwardInput;
-    private static Field moveStrafeInput;
-    private static Field gameSettings;
-    private static Method getHealth;
-    private static Method getStackInSlot;
-    private static Method getItemOfStack;
-    private static Method getBlockName;
-    private static Method getDisplayName;
-    private static Class<?> itemBlockClass;
-    private static Method getBlockOfItem;
-    private static Method getBlockState;
-    private static Method getBlockOfState;
-    private static Method getMaterialOfBlock;
-    private static Method isSolidMaterial;
-    private static Method isAirBlock;
-    private static Class<?> blockPosClass;
-    private static Constructor<?> blockPosCtor;
-    private static Method blockPosGetX;
-    private static Method blockPosGetY;
-    private static Method blockPosGetZ;
-    private static Class<?> vec3Class;
-    private static Constructor<?> vec3Ctor;
-    private static Class<?> enumFacingClass;
-    private static Object[] facings;
-    private static Method rightClick;
-    private static Method sendChatMessage;
-    private static Object airBlock;
-    private static float baseMoveSpeed = 0.1F;
-
+    // current clutch path
     private static boolean active;
-    private static boolean disabled;
-    private static int failures;
-    private static int tickCounter;
-    private static long lastFrameNanos;
-    private static long lastTickMs;
+    private static Vector<PlacementTarget> pendingTargets = new Vector<PlacementTarget>();
+    private static final Set<BlockData> placedBlocks = new HashSet<BlockData>();
+    private static final Set<BlockData> rejectedBlocks = new HashSet<BlockData>();
 
-    private static List<Target> plan = new ArrayList<Target>();
-    private static int planIndex;
-    private static boolean ladderPlan;
-    private static boolean ladderPlaced;
-    private static double ladderCatchX;
-    private static double ladderCatchZ;
-    private static int placed;
-    private static long lastPlaceMs;
+    // rotation state
     private static float aimYaw;
     private static float aimPitch;
-    private static float originalYaw;
-    private static float originalPitch;
-    private static int originalSlot = -1;
+    private static double savedYaw = -999.0;
+    private static double savedPitch = -999.0;
+    private static boolean sendSilentRotation;
+
+    // slot / timer state
+    private static int previousSlot = -1;
+    private static int resetAngleDelayTicks;
     private static int returnDelayTicks;
-    private static int resetDelayTicks;
-    private static int failDelayTicks;
     private static long lastFailMs;
-    private static boolean silentAim;
-    private static double planLandingY = -1.0D;
-    private static final Set<String> finalBlockNames = new HashSet<String>();
+    private static int rejectedAttempts;
+    private static boolean hasLeftGround;
+    private static int groundStuckTicks;
+    private static int slotSwitchTick = -1;
+    private static int idleTicks;
+    private static int aimTicks;
+    private static long lastDiagMs;
+    private static String lastDiag;
 
     private Clutch() {
     }
 
-    /** Entry point, called once per frame from the render dispatcher. */
+    /** Called every frame by the render dispatcher while in a world. */
     public static void tick() {
-        if (!resolve()) {
+        Minecraft mc = Minecraft.func_71410_x();
+        if (mc == null) {
             return;
         }
-        long nowMs = System.currentTimeMillis();
-        if (lastTickMs != 0L && nowMs - lastTickMs < TICK_MS) {
+        EntityPlayerSP player = mc.field_71439_g;
+        if (player == null) {
+            resetInternal(false);
             return;
         }
-        lastTickMs = nowMs;
-        if (disabled) {
+        if (sessionPlayer != player) {
+            sessionPlayer = player;
+            resetInternal(false);
+        }
+        if (sessionWorld != mc.field_71441_e) {
+            // World or dimension change: clear the old path and safe state.
+            sessionWorld = mc.field_71441_e;
+            resetInternal(false);
+        }
+        if (player.field_70173_aa == lastTick) {
+            return;
+        }
+        lastTick = player.field_70173_aa;
+        Module module = ModuleManager.get("Clutch");
+        if (module == null || !module.isEnabled() || mc.field_71441_e == null || mc.field_71442_b == null) {
+            resetInternal(false);
             return;
         }
         try {
-            tickCounter++;
-            run();
-        } catch (Throwable t) {
-            failures++;
-            if (failures >= MAX_FAILURES) {
-                disabled = true;
-                finish(true);
-                log("[Clutch] disabled after repeated failures: " + t);
+            if (mc.field_71462_r != null) {
+                if (active) {
+                    resetInternal(true);
+                }
+                return;
             }
+            onTick(mc, player, module, mc.field_71441_e);
+        } catch (Throwable t) {
+            if (!errorLogged) {
+                errorLogged = true;
+                System.err.println("[NyxwareNative] clutch tick failed:");
+                t.printStackTrace(System.err);
+            }
+            resetInternal(false);
         }
     }
 
-    private static void run() throws Exception {
-        Object mc = getMinecraft.invoke(null);
+    /** Rotation sent by the rotation manager while silent aim is active. */
+    public static float[] getRotations(float yaw, float pitch) {
+        if (!sendSilentRotation) {
+            return null;
+        }
+        return new float[] {aimYaw, aimPitch};
+    }
+
+    /** Module display info (Show block count). */
+    public static String getInfo() {
+        Minecraft mc = Minecraft.func_71410_x();
         if (mc == null) {
-            finish(true);
+            return null;
+        }
+        Module module = ModuleManager.get("Clutch");
+        if (module == null || !module.isEnabled() || !flag(module, S_SHOW_COUNT, false)) {
+            return null;
+        }
+        int count = active ? pendingTargets.size() : countBlocks(mc.field_71439_g, module);
+        return String.valueOf(count);
+    }
+
+    /** Clears state, called when the module turns off. */
+    public static void reset() {
+        resetInternal(true);
+        sessionPlayer = null;
+        sessionWorld = null;
+    }
+
+    private static void resetInternal(boolean restore) {
+        Minecraft mc = Minecraft.func_71410_x();
+        EntityPlayerSP player = mc == null ? null : mc.field_71439_g;
+        if (restore && player != null) {
+            if (previousSlot >= 0 && flag(ModuleManager.get("Clutch"), S_RETURN_SLOT, true)) {
+                PlayerUtils.setSlot(previousSlot, true);
+            }
+            if (savedYaw != -999.0 && player != null && !sendSilentRotation) {
+                player.field_70177_z = (float) savedYaw;
+                player.field_70125_A = (float) savedPitch;
+            }
+        }
+        active = false;
+        pendingTargets.clear();
+        placedBlocks.clear();
+        rejectedBlocks.clear();
+        sendSilentRotation = false;
+        savedYaw = -999.0;
+        savedPitch = -999.0;
+        previousSlot = -1;
+        resetAngleDelayTicks = 0;
+        returnDelayTicks = 0;
+        rejectedAttempts = 0;
+        hasLeftGround = false;
+        groundStuckTicks = 0;
+        slotSwitchTick = -1;
+        idleTicks = 0;
+        aimTicks = 0;
+    }
+
+    private static void diag(String message) {
+        long now = System.currentTimeMillis();
+        if (message.equals(lastDiag) && now - lastDiagMs < 1000L) {
             return;
         }
-        Module module = ModuleManager.get(MODULE);
-        boolean enabled = module != null && module.enabled;
-        if (currentScreen.get(mc) != null || !enabled) {
-            finish(enabled);
-            return;
-        }
-        Object player = thePlayer.get(mc);
-        Object world = theWorld.get(mc);
-        if (player == null || world == null) {
-            finish(true);
-            return;
-        }
-        silentAim = toggle(module, SET_SILENT_AIM, false);
-        tickDelays(module, player);
+        lastDiag = message;
+        lastDiagMs = now;
+        System.err.println("[NyxwareNative] clutch: " + message);
+    }
+
+    // ------------------------------------------------------------------ tick
+
+    private static void onTick(Minecraft mc, EntityPlayerSP player, Module module, WorldClient world) {
+        boolean silentAim = flag(module, S_SILENT, false);
+        tickTimers(mc, player, module, silentAim);
 
         if (active) {
-            continueClutch(module, mc, player, world);
+            if (pendingTargets.isEmpty()) {
+                finishClutch(module, silentAim);
+                return;
+            }
+            if (player.func_70090_H() || player.func_180799_ab() || player.func_70617_f_()) {
+                // In a liquid or on a ladder, stop the active clutch.
+                finishClutch(module, silentAim);
+                return;
+            }
+            if (player.field_70122_E) {
+                if (hasLeftGround) {
+                    // Landed safely after the fall.
+                    finishClutch(module, silentAim);
+                    return;
+                }
+                // Still on the starting block: stop if the player does not leave it.
+                if (++groundStuckTicks > 5) {
+                    finishClutch(module, silentAim);
+                    return;
+                }
+            } else {
+                hasLeftGround = true;
+                groundStuckTicks = 0;
+            }
+            tickClutch(mc, player, world, module, silentAim);
             return;
         }
-        if (plan == null || plan.isEmpty()) {
-            if (failDelayTicks > 0) {
-                failDelayTicks--;
-                return;
-            }
-            double health = ((Number) getHealth.invoke(player)).doubleValue();
-            Sim sim = new Sim(player);
-            boolean standing = onGround.getBoolean(player);
-            double motion = motionY.getDouble(player);
-            if (standing && motion == 0.0D) {
-                return;
-            }
-            Prediction prediction = sim.predict(world);
-            if (!triggered(module, player, sim, prediction, health)) {
-                return;
-            }
-            if (!startClutch(module, player, world, sim, prediction)) {
+
+        // Trigger checks
+        boolean flying = player.field_71075_bZ.field_75100_b;
+        boolean onGround = player.field_70122_E;
+        boolean rising = !onGround && player.field_70181_x > 0.0;
+        if (flying || player.func_70090_H() || player.func_180799_ab() || player.func_70617_f_()) {
+            return;
+        }
+        if (onGround && player.field_70181_x < 0.0) {
+            return;
+        }
+        boolean staircase = flag(module, S_STAIRCASE, true);
+        if (rising) {
+            KeyBinding jumpKey = mc.field_71474_y.field_74314_A;
+            if (!staircase || !KeyUtils.isDown(jumpKey)) {
                 return;
             }
         }
-        continueClutch(module, mc, player, world);
+        boolean onVoid = flag(module, S_ON_VOID, true);
+        boolean onLethal = flag(module, S_ON_LETHAL, true);
+        boolean onBlocks = flag(module, S_ON_BLOCKS, false);
+        if (!(onVoid || onLethal || onBlocks)) {
+            return;
+        }
+        double failDelay = num(module, S_FAIL_DELAY, 100.0);
+        if (System.currentTimeMillis() - lastFailMs < failDelay) {
+            return;
+        }
+        Inputs inputs = Inputs.capture(player);
+        if (!isFallTriggered(mc, player, world, module, inputs, onVoid, onLethal, onBlocks)) {
+            diag("fall not triggered (below void/lethal/block threshold)");
+            return;
+        }
+        ItemStack blockItem = findBlockItem(player, module);
+        boolean autoLadder = flag(module, S_AUTO_LADDER, true);
+        ItemStack ladderItem = autoLadder ? findLadderItem(player) : null;
+        if (blockItem == null && ladderItem == null) {
+            diag("no block or ladder in the hotbar");
+            return;
+        }
+
+        failed:
+        {
+            rejectedBlocks.clear();
+            ArrayList<Vec3> positions = new ArrayList<Vec3>();
+            Vector<PlacementTarget> path = null;
+            if (blockItem != null) {
+                path = searchClutchPath(world, player, inputs, positions);
+            }
+            if ((path == null || path.isEmpty()) && autoLadder && ladderItem != null) {
+                ClutchLadderPlanner planner = new ClutchLadderPlanner(world, player,
+                        inputs.forward, inputs.strafe, inputs.jump, inputs.sneak, inputs.sprint,
+                        placedBlocks, mc.field_71442_b.func_78757_d());
+                path = planner.findPlan();
+            }
+            if (path == null || path.isEmpty()) {
+                diag("no clutch path found");
+                lastFailMs = System.currentTimeMillis();
+                break failed;
+            }
+            if (flag(module, S_LIMIT, false) && path.size() > (int) num(module, S_MAX, 5.0)) {
+                diag("path needs more blocks than Max blocks");
+                lastFailMs = System.currentTimeMillis();
+                break failed;
+            }
+            diag("path found: " + path.size() + " block(s)");
+
+            // Start the clutch.
+            pendingTargets = new Vector<PlacementTarget>(path);
+            placedBlocks.clear();
+            active = true;
+            rejectedAttempts = 0;
+            aimTicks = 0;
+            hasLeftGround = !player.field_70122_E;
+            groundStuckTicks = 0;
+            savedYaw = player.field_70177_z;
+            savedPitch = player.field_70125_A;
+            aimYaw = player.field_70177_z;
+            aimPitch = player.field_70125_A;
+            if (previousSlot == -1) {
+                previousSlot = player.field_71071_by.field_70461_c;
+            }
+            returnDelayTicks = (int) Math.round(num(module, S_RETURN_DELAY, 3.0));
+            resetAngleDelayTicks = (int) Math.round(num(module, S_RESET_DELAY, 3.0));
+            tickClutch(mc, player, world, module, silentAim);
+        }
     }
 
-    // ---------------------------------------------------------------- triggers
+    private static void tickTimers(Minecraft mc, EntityPlayerSP player, Module module, boolean silentAim) {
+        if (active) {
+            return;
+        }
+        // Return to the previous slot after the return delay.
+        if (previousSlot >= 0) {
+            if (!flag(module, S_RETURN_SLOT, true)) {
+                previousSlot = -1;
+            } else if (returnDelayTicks > 0) {
+                --returnDelayTicks;
+            } else {
+                if (previousSlot < 9) {
+                    PlayerUtils.setSlot(previousSlot, true);
+                }
+                previousSlot = -1;
+            }
+        }
+        // Reset the angle after the reset delay (non silent aim only).
+        if (!silentAim && savedYaw != -999.0) {
+            if (!flag(module, S_RESET_ANGLE, true)) {
+                savedYaw = -999.0;
+            } else if (resetAngleDelayTicks > 0) {
+                --resetAngleDelayTicks;
+            } else {
+                float maxStep = flag(module, S_LEGIT, true) ? 12.0f + rng.nextFloat() * 8.0f : 30.0f;
+                float yawDelta = ClutchPlacementPathUtils.wrapAngle((float) savedYaw - player.field_70177_z);
+                float pitchDelta = (float) savedPitch - player.field_70125_A;
+                if (Math.abs(yawDelta) <= maxStep) {
+                    player.field_70177_z = (float) savedYaw;
+                } else {
+                    player.field_70177_z += Math.signum(yawDelta) * maxStep;
+                }
+                if (Math.abs(pitchDelta) <= maxStep) {
+                    player.field_70125_A = (float) savedPitch;
+                } else {
+                    player.field_70125_A += Math.signum(pitchDelta) * maxStep;
+                }
+                if (Math.abs(ClutchPlacementPathUtils.wrapAngle((float) savedYaw - player.field_70177_z)) < 0.01f
+                        && Math.abs((float) savedPitch - player.field_70125_A) < 0.01f) {
+                    savedYaw = -999.0;
+                }
+            }
+        } else if (silentAim) {
+            savedYaw = -999.0;
+        }
+    }
 
-    private static boolean triggered(Module module, Object player, Sim sim, Prediction prediction,
-                                     double health) {
-        boolean onVoid = toggle(module, SET_ON_VOID, true);
-        boolean onLethal = toggle(module, SET_ON_LETHAL, true);
-        boolean onBlocks = toggle(module, SET_ON_BLOCKS, false);
-        if (!onVoid && !onLethal && !onBlocks) {
+    private static void finishClutch(Module module, boolean silentAim) {
+        active = false;
+        pendingTargets.clear();
+        sendSilentRotation = false;
+        rejectedAttempts = 0;
+        hasLeftGround = false;
+        groundStuckTicks = 0;
+        idleTicks = 0;
+        aimTicks = 0;
+        slotSwitchTick = -1;
+        returnDelayTicks = (int) Math.round(num(module, S_RETURN_DELAY, 3.0));
+        resetAngleDelayTicks = (int) Math.round(num(module, S_RESET_DELAY, 3.0));
+        if (silentAim) {
+            savedYaw = -999.0;
+        }
+    }
+
+    private static void tickClutch(Minecraft mc, EntityPlayerSP player, World world, Module module, boolean silentAim) {
+        PlacementTarget target = resolveTarget(world);
+        if (target == null) {
+            if (pendingTargets.isEmpty()) {
+                finishClutch(module, silentAim);
+            } else {
+                resetInternal(false);
+            }
+            return;
+        }
+        if (!selectSlot(player, module, target)) {
+            // No usable block or ladder is left; stop instead of staying stuck.
+            lastFailMs = System.currentTimeMillis();
+            finishClutch(module, silentAim);
+            return;
+        }
+        boolean legit = flag(module, S_LEGIT, true);
+        sendSilentRotation = silentAim;
+
+        Vec3 eye = player.func_174824_e(1.0f);
+        double reach = mc.field_71442_b.func_78757_d();
+        // Only use the rotation the server has already received. A placement packet sent
+        // with an unsent rotation is what flagged the old port.
+        float sentYaw = RotationManager.lastYaw;
+        float sentPitch = RotationManager.lastPitch;
+        Vec3 look = RotationUtils.getVectorForRotation(sentYaw, sentPitch);
+        Vec3 to = eye.func_72441_c(look.field_72450_a * reach, look.field_72448_b * reach, look.field_72449_c * reach);
+        MovingObjectPosition mop = world.func_147447_a(eye, to, false, true, false);
+        BlockPos clickPos = null;
+        EnumFacing clickFacing = null;
+        Vec3 clickVec = null;
+        if (isValidHit(mop, target)) {
+            clickPos = mop.func_178782_a();
+            clickFacing = mop.field_178784_b;
+            clickVec = mop.field_72307_f;
+        }
+        if (clickPos == null && aimTicks >= 2) {
+            // The sent rotation can stay behind the aim (slot switch, lag, sensitivity
+            // snapping). After a short aim, trace straight at the support face and
+            // place anyway instead of waiting forever.
+            Vec3 aimPoint = faceCenter(world, target);
+            MovingObjectPosition direct = world.func_147447_a(eye, aimPoint, false, true, false);
+            if (isValidHit(direct, target)) {
+                clickPos = direct.func_178782_a();
+                clickFacing = direct.field_178784_b;
+                clickVec = direct.field_72307_f;
+            }
+        }
+        boolean looking = clickPos != null;
+        // Wait one tick after a slot switch so the server sees the slot change first.
+        if (looking && player.field_70173_aa != slotSwitchTick) {
+            if (idleTicks > 0) {
+                --idleTicks;
+                return;
+            }
+            BlockData placedCell = target.getPlacedBlock();
+            AxisAlignedBB cell = new AxisAlignedBB(placedCell.x, placedCell.y, placedCell.z,
+                    placedCell.x + 1, placedCell.y + 1, placedCell.z + 1);
+            if (player.func_174813_aQ() != null && cell.func_72326_a(player.func_174813_aQ())) {
+                // Do not try to place a block inside the player's own body.
+                return;
+            }
+            ItemStack stack = player.field_71071_by.func_70301_a(player.field_71071_by.field_70461_c);
+            if (stack == null) {
+                return;
+            }
+            Vec3 hitVec = clickVec != null ? clickVec : faceCenter(world, target);
+            boolean placed = mc.field_71442_b.func_178890_a(player, (WorldClient) world, stack,
+                    clickPos, clickFacing, hitVec);
+            if (placed) {
+                player.func_71038_i();
+                placedBlocks.add(target.getPlacedBlock());
+                pendingTargets.removeElementAt(0);
+                rejectedAttempts = 0;
+                // On slow falls, sometimes wait one tick like a human click gap.
+                if (legit && Math.abs(player.field_70181_x) < 0.6 && rng.nextDouble() < 0.35) {
+                    idleTicks = 1;
+                }
+                if (pendingTargets.isEmpty()) {
+                    finishClutch(module, silentAim);
+                }
+            } else {
+                ++rejectedAttempts;
+                diag("placement rejected at " + target.getPlacedBlock() + " via " + clickPos + " side " + clickFacing);
+                if (rejectedAttempts > 20) {
+                    resetInternal(false);
+                }
+            }
+            return;
+        }
+        ++aimTicks;
+        if (aimTicks == 4 && !looking) {
+            diag("aiming at " + target.getPlacedBlock() + " but the ray does not see support " + target.supportBlock);
+        }
+
+        // Turn toward the next placement point and wait for the next movement packet.
+        Vec3 hit = ClutchPlacementPathUtils.findBestPlacementHitPointWithinReach(
+                player, world, eye, target, sentYaw, sentPitch, reach);
+        if (hit == null) {
+            hit = faceCenter(world, target);
+        }
+        if (legit) {
+            hit = jitterHitPoint(world, target, hit);
+        }
+        target.hitPoint = hit;
+        float[] desired = ClutchPlacementPathUtils.lookAt(eye, hit);
+        // Small aim wobble so the rotation path is not perfectly straight.
+        if (legit) {
+            desired[0] += (float) ((rng.nextDouble() - 0.5) * 0.30);
+            desired[1] += (float) ((rng.nextDouble() - 0.5) * 0.20);
+        }
+        double speed = num(module, S_SPEED, 3.5);
+        float maxStep = (float) (15.0 + 85.0 * (speed / 10.0));
+        float yawDelta = Math.abs(ClutchPlacementPathUtils.wrapAngle(desired[0] - aimYaw));
+        float pitchDelta = Math.abs(desired[1] - aimPitch);
+        float total = yawDelta + pitchDelta;
+        if (total > 0.0f) {
+            float ticks = Math.max(1, pendingTargets.size());
+            float step = Math.min(maxStep, total / 1.8f / ticks);
+            if (legit) {
+                step *= 0.85f + rng.nextFloat() * 0.30f;
+                // Legit: do not turn faster than a hand can move the mouse.
+                step = Math.min(step, 18.0f);
+            }
+            aimYaw = stepAngle(aimYaw, desired[0], step * (yawDelta / total));
+            aimPitch = stepAngle(aimPitch, desired[1], step * (pitchDelta / total));
+        }
+        float[] fixed = RotationUtils.fixSensitivity(aimYaw, aimPitch, sentYaw, sentPitch);
+        aimYaw = fixed[0];
+        aimPitch = fixed[1];
+        if (aimPitch > 90.0f) {
+            aimPitch = 90.0f;
+        } else if (aimPitch < -90.0f) {
+            aimPitch = -90.0f;
+        }
+        if (!silentAim) {
+            player.field_70177_z = aimYaw;
+            player.field_70125_A = aimPitch;
+        }
+    }
+
+    /** True when a block ray hit clicks the support face or a face that fills the target cell. */
+    private static boolean isValidHit(MovingObjectPosition mop, PlacementTarget target) {
+        if (mop == null || mop.field_72313_a != MovingObjectPosition.MovingObjectType.BLOCK
+                || mop.func_178782_a() == null || mop.field_178784_b == null) {
             return false;
         }
-        if (!prediction.landed) {
+        BlockPos hitPos = mop.func_178782_a();
+        EnumFacing side = mop.field_178784_b;
+        boolean hitSupport = hitPos.func_177958_n() == target.supportBlock.x
+                && hitPos.func_177956_o() == target.supportBlock.y
+                && hitPos.func_177952_p() == target.supportBlock.z;
+        if (hitSupport) {
+            return !target.offsetFromSupport || target.facing == null || side == target.facing;
+        }
+        // The ray can also land on a neighbour whose clicked face puts the block
+        // into the target cell. Both ways are valid placements.
+        BlockData placed = target.getPlacedBlock();
+        BlockPos adjacent = hitPos.func_177982_a(side.func_82601_c(), side.func_96559_d(), side.func_82599_e());
+        return adjacent.func_177958_n() == placed.x
+                && adjacent.func_177956_o() == placed.y
+                && adjacent.func_177952_p() == placed.z;
+    }
+
+    private static PlacementTarget resolveTarget(World world) {
+        while (!pendingTargets.isEmpty()) {
+            PlacementTarget target = pendingTargets.firstElement();
+            if (target == null) {
+                pendingTargets.removeElementAt(0);
+                continue;
+            }
+            if (target.offsetFromSupport && ClutchPlacementPathUtils.isReplaceable(world, target.supportBlock)) {
+                // The block to click on was removed.
+                resetInternal(false);
+                return null;
+            }
+            BlockData placed = target.getPlacedBlock();
+            if (placedBlocks.contains(placed) || !ClutchPlacementPathUtils.isReplaceable(world, placed)) {
+                placedBlocks.add(placed);
+                pendingTargets.removeElementAt(0);
+                continue;
+            }
+            if (!ClutchPlacementPathUtils.isPlacementSpaceClear(world, sessionPlayer, placed)) {
+                resetInternal(false);
+                return null;
+            }
+            return target;
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------- planning
+
+    private static boolean isFallTriggered(Minecraft mc, EntityPlayerSP player, World world, Module module,
+                                           Inputs inputs, boolean onVoid, boolean onLethal, boolean onBlocks) {
+        ClutchSim.State state = ClutchSim.capture(player);
+        int requiredGroundTicks = onBlocks ? 3 : 1;
+        int groundedTicks = 0;
+        BlockData landing = null;
+        for (int tick = 0; tick <= 60; ++tick) {
+            ClutchSim.tick(world, state, inputs.forward, inputs.strafe, inputs.jump, inputs.sneak, inputs.sprint);
+            int bx = MathHelper.func_76128_c(state.x);
+            int by = MathHelper.func_76128_c(state.y - 0.015625);
+            int bz = MathHelper.func_76128_c(state.z);
+            BlockData feet = new BlockData(bx, by, bz);
+            boolean special = isSpecialLandingBlock(world, feet);
+            if (state.onGround || special) {
+                ++groundedTicks;
+                if (landing == null) {
+                    landing = feet;
+                }
+                if (groundedTicks >= requiredGroundTicks) {
+                    break;
+                }
+            } else {
+                landing = null;
+                groundedTicks = 0;
+            }
+            if (state.y <= 0.0) {
+                landing = null;
+                break;
+            }
+        }
+        if (landing == null) {
             return onVoid;
         }
-        double drop = sim.y - (prediction.blockY + 1.0D);
-        if (drop <= 0.0D) {
-            return false;
+        if (onLethal && player.field_70163_u - (double) landing.y - 3.0 > (double) player.func_110143_aJ()) {
+            return true;
         }
-        if (onLethal) {
-            double damage = drop - 3.0D;
-            if (damage > 0.0D && damage + 1.5D >= health) {
-                return true;
-            }
-        }
-        if (onBlocks) {
-            double min = setting(module, SET_MIN_BLOCKS, 3.0D);
-            double max = setting(module, SET_MAX_BLOCKS, 40.0D);
-            if (drop > min && drop <= max) {
-                return true;
-            }
+        if (onBlocks && player.field_70163_u - (double) (landing.y + 1) >= num(module, S_BLOCKS, 6.0)) {
+            return true;
         }
         return false;
     }
 
-    private static boolean startClutch(Module module, Object player, Object world, Sim sim,
-                                       Prediction prediction) throws Exception {
-        if (toggle(module, SET_WHITELIST, false)) {
-            Object held = getStackInSlot.invoke(inventory.get(player), currentItem.getInt(inventory.get(player)));
-            if (!isPlaceableBlock(held)) {
-                return false;
-            }
-        }
-        int slot = findBlockSlot(module, player);
-        int ladderSlot = findLadderSlot(player);
-        if (slot < 0 && (ladderSlot < 0 || !toggle(module, SET_AUTO_LADDER, true))) {
-            return false;
-        }
-        List<Target> found = slot >= 0 ? searchPlan(module, player, world, sim, prediction) : null;
-        ladderPlan = false;
-        ladderPlaced = false;
-        if (found == null || found.isEmpty()) {
-            if (ladderSlot >= 0 && toggle(module, SET_AUTO_LADDER, true)) {
-                found = ladderPlan(player, world, sim, prediction);
-                ladderPlan = found != null && !found.isEmpty();
-            }
-        }
-        if (found == null || found.isEmpty()) {
-            lastFailMs = System.currentTimeMillis();
-            failDelayTicks = (int) Math.max(1, Math.round(setting(module, SET_FAIL_DELAY, 100.0D) / (double) TICK_MS));
-            if (debug(module)) {
-                log("[Clutch] no path found");
-            }
-            return false;
-        }
-        if (toggle(module, SET_LIMIT_BLOCKS, false)) {
-            int max = (int) setting(module, SET_MAX_PLACED, 10.0D);
-            int blocks = 0;
-            for (Target target : found) {
-                if (!target.ladder) {
-                    blocks++;
+    private static boolean isSpecialLandingBlock(World world, BlockData data) {
+        Block block = ClutchPlacementPathUtils.blockAt(world, data);
+        return block instanceof BlockLadder || block instanceof BlockVine;
+    }
+
+    private static Vector<PlacementTarget> searchClutchPath(World world, EntityPlayerSP player,
+                                                            Inputs inputs, ArrayList<Vec3> candidatePositions) {
+        ClutchSim.State state = ClutchSim.capture(player);
+        HashMap<BlockData, Set<BlockData>> graphMap = new HashMap<BlockData, Set<BlockData>>();
+        HashMap<BlockData, Double> pathScores = new HashMap<BlockData, Double>();
+        HashSet<BlockData> supportBlocks = new HashSet<BlockData>();
+        int lowestYOffset = player.field_70122_E ? -2 : (player.field_70181_x > 0.0 ? -3 : -1);
+        int simulatedTicks = 0;
+
+        for (int tick = 0; tick <= 80; ++tick) {
+            candidatePositions.add(new Vec3(state.x, state.y, state.z));
+            int px = MathHelper.func_76128_c(state.x);
+            int py = MathHelper.func_76128_c(state.y);
+            int pz = MathHelper.func_76128_c(state.z);
+            double feetY = state.y;
+            for (int yOff = 0; yOff >= lowestYOffset; --yOff) {
+                for (int radius = 0; radius < 4; ++radius) {
+                    for (int dx = -radius; dx <= radius; ++dx) {
+                        for (int dz = -radius; dz <= radius; ++dz) {
+                            if (Math.abs(dx) != radius && Math.abs(dz) != radius) {
+                                continue;
+                            }
+                            BlockData cand = new BlockData(px + dx, py + yOff, pz + dz);
+                            if (rejectedBlocks.contains(cand)) {
+                                continue;
+                            }
+                            Block block = ClutchPlacementPathUtils.blockAt(world, cand);
+                            if (ClutchPlacementPathUtils.isLiquid(block)
+                                    || !ClutchPlacementPathUtils.isSolidBlock(block)) {
+                                rejectedBlocks.add(cand);
+                                continue;
+                            }
+                            if ((double) (cand.y + 1) > feetY + 0.001) {
+                                continue;
+                            }
+                            boolean placeable = supportBlocks.contains(cand)
+                                    || (!ClutchPlacementPathUtils.isReplaceable(world, cand)
+                                        && !ClutchPlacementPathUtils.isBlacklistedPlacementBlock(block));
+                            if (!placeable) {
+                                rejectedBlocks.add(cand);
+                                continue;
+                            }
+                            supportBlocks.add(cand);
+                            if (!graphMap.containsKey(cand)) {
+                                graphMap.put(cand, new HashSet<BlockData>());
+                            }
+                            if (!pathScores.containsKey(cand)) {
+                                double dxp = (cand.x + 0.5) - player.field_70165_t;
+                                double dzp = (cand.z + 0.5) - player.field_70161_v;
+                                pathScores.put(cand, Math.sqrt(dxp * dxp + dzp * dzp));
+                            }
+                        }
+                    }
                 }
             }
-            if (blocks > max) {
-                log("[Clutch] needs " + blocks + " blocks (max " + max + ")");
-                return false;
+            // Simulate the next tick, like the reference falling simulation.
+            ClutchSim.tick(world, state, inputs.forward, inputs.strafe, inputs.jump, inputs.sneak, inputs.sprint);
+            ++simulatedTicks;
+            if (state.motionY <= 0.0) {
+                int landingY = MathHelper.func_76128_c(state.y) - 1;
+                BlockData landingBlock = new BlockData(MathHelper.func_76128_c(state.x), landingY,
+                        MathHelper.func_76128_c(state.z));
+                for (BlockData support : graphMap.keySet()) {
+                    if (landingY != support.y || support.equals(landingBlock)) {
+                        continue;
+                    }
+                    int distance = Math.abs(support.x - landingBlock.x)
+                            + Math.abs(support.z - landingBlock.z) - 1;
+                    if (distance <= simulatedTicks) {
+                        graphMap.get(support).add(landingBlock);
+                    }
+                }
+            }
+            if (state.y <= 0.0 || state.onGround) {
+                break;
             }
         }
-        if (toggle(module, SET_BLACKLIST, true)) {
-            // targets are already filtered against the blacklist
+
+        // Pick one reachable landing cell per support block, nearest first.
+        ArrayList<BlockData[]> pairs = new ArrayList<BlockData[]>();
+        HashMap<BlockData[], Double> pairScores = new HashMap<BlockData[], Double>();
+        for (BlockData support : graphMap.keySet()) {
+            Set<BlockData> landingBlocks = graphMap.get(support);
+            if (landingBlocks == null || landingBlocks.isEmpty()) {
+                continue;
+            }
+            BlockData bestTarget = null;
+            int bestDistance = Integer.MAX_VALUE;
+            for (BlockData target : landingBlocks) {
+                if (!ClutchPlacementPathUtils.isReplaceable(world, target)) {
+                    continue;
+                }
+                int distance = Math.abs(support.x - target.x) + Math.abs(support.y - target.y)
+                        + Math.abs(support.z - target.z);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestTarget = target;
+                }
+            }
+            if (bestTarget == null || bestTarget.y != support.y) {
+                continue;
+            }
+            BlockData[] pair = new BlockData[] {support, bestTarget};
+            Double supportScore = pathScores.get(support);
+            pairs.add(pair);
+            pairScores.put(pair, bestDistance + (supportScore == null ? 0.0 : supportScore));
         }
-        plan = found;
-        planIndex = 0;
-        placed = 0;
-        lastPlaceMs = 0L;
-        ladderPlaced = false;
-        originalSlot = currentItem.getInt(inventory.get(player));
-        originalYaw = rotationYaw.getFloat(player);
-        originalPitch = rotationPitch.getFloat(player);
-        aimYaw = originalYaw;
-        aimPitch = originalPitch;
-        planLandingY = prediction.landed ? prediction.blockY + 1.0D : -1.0D;
-        active = true;
-        if (debug(module)) {
-            log("[Clutch] path with " + found.size() + " targets, slot " + slot
-                    + (ladderPlan ? " (ladder)" : ""));
+        if (pairs.isEmpty()) {
+            return null;
+        }
+        pairs.sort(new java.util.Comparator<BlockData[]>() {
+            @Override
+            public int compare(BlockData[] a, BlockData[] b) {
+                return Double.compare(pairScores.get(a), pairScores.get(b));
+            }
+        });
+
+        ArrayList<Vector<PlacementTarget>> candidates = new ArrayList<Vector<PlacementTarget>>();
+        HashMap<Vector<PlacementTarget>, Double> scores = new HashMap<Vector<PlacementTarget>, Double>();
+        int planned = 0;
+        for (BlockData[] pair : pairs) {
+            if (planned++ >= 6) {
+                break;
+            }
+            BlockData support = pair[0];
+            BlockData target = pair[1];
+            int baseDepth = Math.abs(support.x - target.x);
+            int verticalDepth = Math.abs(support.y - target.y);
+            int extraDepth = Math.abs(support.z - target.z);
+            ClutchPlacementSearchStrategy strategy = new ClutchPlacementSearchStrategy(
+                    baseDepth, verticalDepth, extraDepth, world, player, candidatePositions, placedBlocks);
+            Vector<PlacementTarget> path = new ClutchSearchPlanner(strategy).findPath(support, target);
+            if (path == null || path.isEmpty() || !path.lastElement().getPlacedBlock().equals(target)) {
+                continue;
+            }
+            if (path.size() > simulatedTicks) {
+                continue;
+            }
+            double score = path.size() * 1000.0 + pairScores.get(pair) * 10.0;
+            candidates.add(path);
+            scores.put(path, score);
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        candidates.sort(new java.util.Comparator<Vector<PlacementTarget>>() {
+            @Override
+            public int compare(Vector<PlacementTarget> a, Vector<PlacementTarget> b) {
+                return Double.compare(scores.get(a), scores.get(b));
+            }
+        });
+        int checked = 0;
+        for (Vector<PlacementTarget> path : candidates) {
+            if (checked++ >= 4) {
+                break;
+            }
+            boolean valid = true;
+            for (PlacementTarget t : path) {
+                BlockData cell = t.getPlacedBlock();
+                if (!ClutchPlacementPathUtils.isReplaceable(world, cell)
+                        || !ClutchPlacementPathUtils.isPlacementSpaceClear(world, player, cell)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) {
+                return path;
+            }
+        }
+        return null;
+    }
+
+    /** Scores a placement path against the simulated fall positions (reference scorePlacementPath). */
+    public static int scorePlacementPath(ArrayList<Vec3> candidatePositions, World world, Vector<PlacementTarget> path) {
+        if (path == null || path.isEmpty()) {
+            return Integer.MAX_VALUE;
+        }
+        Stack<PlacementTarget> remaining = new Stack<PlacementTarget>();
+        for (PlacementTarget target : path) {
+            remaining.push(target);
+        }
+        boolean noTargetReached = true;
+        double score = path.size() * 100.0;
+        for (Vec3 position : candidatePositions) {
+            if (remaining.isEmpty()) {
+                break;
+            }
+            PlacementTarget target = remaining.peek();
+            Vec3 eye = new Vec3(position.field_72450_a, position.field_72448_b + 1.62, position.field_72449_c);
+            if (ClutchPlacementPathUtils.isBlockFaceVisible(eye, world, target.supportBlock, target.facing)) {
+                remaining.pop();
+                noTargetReached = false;
+            } else {
+                score += 100000.0;
+            }
+            BlockData placed = target.getPlacedBlock();
+            double dx = (placed.x + 0.5) - eye.field_72450_a;
+            double dz = (placed.z + 0.5) - eye.field_72449_c;
+            score += Math.sqrt(dx * dx + dz * dz) * 50000.0;
+        }
+        score += remaining.size() * 100000.0;
+        if (noTargetReached) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) score;
+    }
+
+    // ---------------------------------------------------------- slot selection
+
+    private static ItemStack findBlockItem(EntityPlayerSP player, Module module) {
+        int slot = findBestBlockSlot(player, module);
+        return slot < 0 ? null : player.field_71071_by.func_70301_a(slot);
+    }
+
+    private static ItemStack findLadderItem(EntityPlayerSP player) {
+        for (int i = 0; i < 9; ++i) {
+            ItemStack stack = player.field_71071_by.func_70301_a(i);
+            if (isLadderStack(stack)) {
+                return stack;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isLadderStack(ItemStack stack) {
+        if (stack == null || !(stack.func_77973_b() instanceof ItemBlock)) {
+            return false;
+        }
+        return Block.func_149682_b(((ItemBlock) stack.func_77973_b()).func_179223_d()) == 65;
+    }
+
+    private static int findBestBlockSlot(EntityPlayerSP player, Module module) {
+        boolean blacklist = flag(module, S_BLACKLIST, true);
+        boolean whitelist = flag(module, S_HELD_WHITELIST, false);
+        boolean autoLadder = flag(module, S_AUTO_LADDER, true);
+        int current = player.field_71071_by.field_70461_c;
+        int bestSlot = -1;
+        int bestScore = Integer.MAX_VALUE;
+        for (int i = 0; i < 9; ++i) {
+            ItemStack stack = player.field_71071_by.func_70301_a(i);
+            if (stack == null || !(stack.func_77973_b() instanceof ItemBlock)) {
+                continue;
+            }
+            if (autoLadder && isLadderStack(stack)) {
+                continue;
+            }
+            Block block = ((ItemBlock) stack.func_77973_b()).func_179223_d();
+            if (blacklist && ClutchPlacementPathUtils.isBlacklistedPlacementBlock(block)) {
+                continue;
+            }
+            boolean allowed = !whitelist || i == current;
+            if (!allowed) {
+                continue;
+            }
+            int id = Block.func_149682_b(block);
+            int score = 1000 + i;
+            for (int p = 0; p < PREFERRED_BLOCK_IDS.length; ++p) {
+                if (PREFERRED_BLOCK_IDS[p] == id) {
+                    score = p;
+                    break;
+                }
+            }
+            if (score < bestScore) {
+                bestScore = score;
+                bestSlot = i;
+            }
+        }
+        return bestSlot;
+    }
+
+    private static boolean selectSlot(EntityPlayerSP player, Module module, PlacementTarget target) {
+        int slot;
+        if (target.ladderPlacement) {
+            slot = -1;
+            for (int i = 0; i < 9; ++i) {
+                if (isLadderStack(player.field_71071_by.func_70301_a(i))) {
+                    slot = i;
+                    break;
+                }
+            }
+        } else {
+            slot = findBestBlockSlot(player, module);
+        }
+        if (slot < 0) {
+            return false;
+        }
+        if (slot != player.field_71071_by.field_70461_c) {
+            if (previousSlot == -1) {
+                previousSlot = player.field_71071_by.field_70461_c;
+            }
+            PlayerUtils.setSlot(slot, true);
+            slotSwitchTick = player.field_70173_aa;
         }
         return true;
     }
 
-    // ------------------------------------------------------------- execution
-
-    private static void continueClutch(Module module, Object mc, Object player, Object world)
-            throws Exception {
-        if (!active) {
-            return;
+    private static int countBlocks(EntityPlayerSP player, Module module) {
+        if (player == null) {
+            return 0;
         }
-        boolean sameSlot = toggle(module, SET_RETURN_SLOT, true);
-        boolean sameAngle = toggle(module, SET_RESET_ANGLE, true);
-        if (onGround.getBoolean(player)) {
-            finish(sameSlot || sameAngle);
-            return;
-        }
-        if (ladderPlan && ladderPlaced) {
-            boolean onLadder = isLadderAt(world, player);
-            if (onLadder) {
-                finish(sameSlot || sameAngle);
-                return;
-            }
-        }
-        while (planIndex < plan.size()) {
-            Target target = plan.get(planIndex);
-            if (!isAir(world, target.px, target.py, target.pz)) {
-                planIndex++;
+        boolean blacklist = flag(module, S_BLACKLIST, true);
+        boolean whitelist = flag(module, S_HELD_WHITELIST, false);
+        boolean autoLadder = flag(module, S_AUTO_LADDER, true);
+        int current = player.field_71071_by.field_70461_c;
+        int count = 0;
+        for (int i = 0; i < 9; ++i) {
+            if (whitelist && i != current) {
                 continue;
             }
-            if (!isSupport(world, target.sx, target.sy, target.sz)) {
-                Target replacement = reSupport(world, target);
-                if (replacement == null) {
-                    planIndex++;
-                    continue;
-                }
-                target = replacement;
-                plan.set(planIndex, target);
-            }
-            break;
-        }
-        if (planIndex >= plan.size()) {
-            if (ladderPlan) {
-                ladderPlaced = true;
-                ladderCatchX = posX.getDouble(player);
-                ladderCatchZ = posZ.getDouble(player);
-            }
-            return;
-        }
-        Target target = plan.get(planIndex);
-        double eyeX = posX.getDouble(player);
-        double eyeY = posY.getDouble(player) + EYE_HEIGHT;
-        double eyeZ = posZ.getDouble(player);
-        double distance = Math.sqrt(sq(target.hx - eyeX) + sq(target.hy - eyeY) + sq(target.hz - eyeZ));
-        if (distance > REACH) {
-            return;
-        }
-        double[] angles = aim(eyeX, eyeY, eyeZ, target.hx, target.hy, target.hz);
-        double smoothing = setting(module, SET_ROT_SMOOTHING, 6.0D);
-        double speed = setting(module, SET_SPEED, 3.5D);
-        double maxStep = 15.0D + 85.0D * (speed / 10.0D);
-        double factor = 1.0D - Math.min(0.9D, smoothing / 10.0D);
-        double step = Math.max(2.0D, maxStep * factor);
-        aimYaw = (float) (aimYaw + wrap(angles[0] - aimYaw) * Math.min(1.0D, step / Math.max(1.0D, Math.abs(wrap(angles[0] - aimYaw)))));
-        aimPitch = (float) (aimPitch + (angles[1] - aimPitch) * Math.min(1.0D, step / Math.max(1.0D, Math.abs(angles[1] - aimPitch))));
-        rotationYaw.setFloat(player, aimYaw);
-        rotationPitch.setFloat(player, aimPitch);
-        boolean aimed = Math.abs(wrap(angles[0] - aimYaw)) < 3.0D
-                && Math.abs(angles[1] - aimPitch) < 3.0D;
-        if (!aimed) {
-            return;
-        }
-        long cooldown = (long) setting(module, SET_PLACE_COOLDOWN, 40.0D);
-        long now = System.currentTimeMillis();
-        if (lastPlaceMs != 0L && now - lastPlaceMs < cooldown) {
-            return;
-        }
-        int slot = target.ladder ? findLadderSlot(player) : findBlockSlot(module, player);
-        if (slot < 0) {
-            return;
-        }
-        Object inv = inventory.get(player);
-        if (currentItem.getInt(inv) != slot) {
-            currentItem.setInt(inv, slot);
-        }
-        Object stack = getStackInSlot.invoke(inv, slot);
-        Object controller = playerController.get(mc);
-        Object hit = vec3Ctor.newInstance(target.hx, target.hy, target.hz);
-        Object pos = blockPosCtor.newInstance(target.sx, target.sy, target.sz);
-        Object accepted = rightClick.invoke(controller, player, world, stack, pos, facings[target.face], hit);
-        if (Boolean.TRUE.equals(accepted)) {
-            placed++;
-            lastPlaceMs = now;
-            planIndex++;
-            if (debug(module)) {
-                log("[Clutch] placed " + target.px + " " + target.py + " " + target.pz
-                        + " placed=" + placed);
-            }
-        }
-        int maxPlaced = (int) setting(module, SET_MAX_PLACED, 10.0D);
-        if (toggle(module, SET_LIMIT_BLOCKS, false) && placed >= maxPlaced) {
-            plan = new ArrayList<Target>();
-        }
-    }
-
-    private static Target reSupport(Object world, Target target) throws Exception {
-        for (int face = 0; face < 6; face++) {
-            int sx = target.px - FACING[face][0];
-            int sy = target.py - FACING[face][1];
-            int sz = target.pz - FACING[face][2];
-            if (isSupport(world, sx, sy, sz)) {
-                double[] hit = hitPoint(sx, sy, sz, face);
-                return new Target(sx, sy, sz, target.px, target.py, target.pz, face, hit[0], hit[1], hit[2],
-                        target.ladder);
-            }
-        }
-        return null;
-    }
-
-    private static void tickDelays(Module module, Object player) throws Exception {
-        if (active) {
-            return;
-        }
-        if (returnDelayTicks > 0) {
-            returnDelayTicks--;
-            if (returnDelayTicks == 0 && originalSlot >= 0 && toggle(module, SET_RETURN_SLOT, true)) {
-                Object inv = inventory.get(player);
-                currentItem.setInt(inv, originalSlot);
-                originalSlot = -1;
-            }
-        }
-        if (resetDelayTicks > 0) {
-            resetDelayTicks--;
-            if (resetDelayTicks == 0 && toggle(module, SET_RESET_ANGLE, true)) {
-                rotationYaw.setFloat(player, originalYaw);
-                rotationPitch.setFloat(player, originalPitch);
-            }
-        }
-    }
-
-    private static void finish(boolean restore) {
-        if (!active) {
-            return;
-        }
-        active = false;
-        plan = new ArrayList<Target>();
-        planIndex = 0;
-        ladderPlan = false;
-        ladderPlaced = false;
-        placed = 0;
-        lastPlaceMs = 0L;
-        if (restore && resolved) {
-            try {
-                Object mc = getMinecraft.invoke(null);
-                Object player = mc == null ? null : thePlayer.get(mc);
-                Module module = ModuleManager.get(MODULE);
-                if (player != null && module != null) {
-                    returnDelayTicks = toggle(module, SET_RETURN_SLOT, true)
-                            ? (int) Math.round(setting(module, SET_RETURN_DELAY, 3.0D)) : 0;
-                    resetDelayTicks = toggle(module, SET_RESET_ANGLE, true) && !silentAim
-                            ? (int) Math.round(setting(module, SET_RESET_DELAY, 3.0D)) : 0;
-                    if (returnDelayTicks <= 0 && originalSlot >= 0) {
-                        currentItem.setInt(inventory.get(player), originalSlot);
-                        originalSlot = -1;
-                    }
-                    if (resetDelayTicks <= 0 && !silentAim) {
-                        rotationYaw.setFloat(player, originalYaw);
-                        rotationPitch.setFloat(player, originalPitch);
-                    }
-                }
-            } catch (Throwable ignored) {
-                // the module is already inactive; a failed restore must not throw again
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- planning
-
-    private static List<Target> searchPlan(Module module, Object player, Object world, Sim sim,
-                                           Prediction prediction) throws Exception {
-        List<double[]> path = sim.positions;
-        int from = Math.min(2, Math.max(0, path.size() - 1));
-        int to = prediction.landed ? Math.max(from, prediction.tick - 1) : Math.min(path.size() - 1, from + 30);
-        for (int tick = from; tick <= to; tick++) {
-            double[] position = path.get(tick);
-            int cellY = (int) Math.floor(position[1]) - 1;
-            int cellX = (int) Math.floor(position[0]);
-            int cellZ = (int) Math.floor(position[2]);
-            List<Target> chain = chainTo(module, world, cellX, cellY, cellZ, position, player);
-            if (chain != null && !chain.isEmpty()) {
-                return chain;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Builds a placement chain that ends under the given feet position.  Cells are
-     * found backwards from the landing cell to a cell whose block face can be seen
-     * from the player's future eye positions.
-     */
-    private static List<Target> chainTo(Module module, Object world, int goalX, int goalY, int goalZ,
-                                        double[] feet, Object player) throws Exception {
-        if (goalY < 0 || !isAir(world, goalX, goalY, goalZ)) {
-            return null;
-        }
-        if (isSolid(world, goalX, goalY - 1, goalZ)) {
-            return null; // already standing on ground there
-        }
-        double eyeX = feet[0];
-        double eyeY = feet[1] + EYE_HEIGHT;
-        double eyeZ = feet[2];
-        LinkedList<int[]> queue = new LinkedList<int[]>();
-        Map<String, int[]> parents = new LinkedHashMap<String, int[]>();
-        queue.add(new int[] {goalX, goalY, goalZ});
-        parents.put(key(goalX, goalY, goalZ), new int[] {goalX, goalY, goalZ});
-        int[][] order = {{0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
-        int[] found = null;
-        int visited = 0;
-        while (!queue.isEmpty() && visited++ < 400) {
-            int[] cell = queue.removeFirst();
-            if (hasVisibleSupport(world, cell[0], cell[1], cell[2], eyeX, eyeY, eyeZ)) {
-                found = cell;
-                break;
-            }
-            for (int[] delta : order) {
-                int x = cell[0] + delta[0];
-                int y = cell[1] + delta[1];
-                int z = cell[2] + delta[2];
-                if (y < 0 || Math.abs(x - (int) Math.floor(feet[0])) > SEARCH_RADIUS
-                        || Math.abs(z - (int) Math.floor(feet[2])) > SEARCH_RADIUS) {
-                    continue;
-                }
-                String key = key(x, y, z);
-                if (parents.containsKey(key)) {
-                    continue;
-                }
-                if (!isAir(world, x, y, z) || isLadderBlockAt(world, x, y, z)) {
-                    continue;
-                }
-                parents.put(key, cell);
-                queue.addLast(new int[] {x, y, z});
-            }
-        }
-        if (found == null) {
-            return null;
-        }
-        List<int[]> cells = new ArrayList<int[]>();
-        int[] current = found;
-        while (current != null) {
-            cells.add(current);
-            int[] parent = parents.get(key(current[0], current[1], current[2]));
-            if (parent == current || (parent != null && parent[0] == current[0]
-                    && parent[1] == current[1] && parent[2] == current[2])) {
-                current = null;
-            } else {
-                current = parent;
-            }
-            if (cells.size() > SEARCH_DEPTH) {
-                return null;
-            }
-        }
-        // place from the reachable end towards the landing cell
-        List<Target> targets = new ArrayList<Target>();
-        Set<String> pending = new HashSet<String>();
-        for (int i = cells.size() - 1; i >= 0; i--) {
-            int[] cell = cells.get(i);
-            Target target = buildTarget(module, world, cell, pending, eyeX, eyeY, eyeZ);
-            if (target == null) {
-                return null;
-            }
-            pending.add(key(cell[0], cell[1], cell[2]));
-            targets.add(target);
-        }
-        return targets;
-    }
-
-    private static Target buildTarget(Module module, Object world, int[] cell, Set<String> pending,
-                                      double eyeX, double eyeY, double eyeZ) throws Exception {
-        for (int face = 0; face < 6; face++) {
-            int sx = cell[0] - FACING[face][0];
-            int sy = cell[1] - FACING[face][1];
-            int sz = cell[2] - FACING[face][2];
-            boolean support = isSupport(world, sx, sy, sz) || pending.contains(key(sx, sy, sz));
-            if (!support) {
+            ItemStack stack = player.field_71071_by.func_70301_a(i);
+            if (stack == null || !(stack.func_77973_b() instanceof ItemBlock)) {
                 continue;
             }
-            double[] hit = hitPoint(sx, sy, sz, face);
-            double distance = Math.sqrt(sq(hit[0] - eyeX) + sq(hit[1] - eyeY) + sq(hit[2] - eyeZ));
-            if (distance > REACH) {
+            if (autoLadder && isLadderStack(stack)) {
                 continue;
             }
-            return new Target(sx, sy, sz, cell[0], cell[1], cell[2], face, hit[0], hit[1], hit[2], false);
-        }
-        return null;
-    }
-
-    private static boolean hasVisibleSupport(Object world, int x, int y, int z,
-                                             double eyeX, double eyeY, double eyeZ) throws Exception {
-        for (int face = 0; face < 6; face++) {
-            int sx = x - FACING[face][0];
-            int sy = y - FACING[face][1];
-            int sz = z - FACING[face][2];
-            if (!isSupport(world, sx, sy, sz)) {
+            Block block = ((ItemBlock) stack.func_77973_b()).func_179223_d();
+            if (blacklist && ClutchPlacementPathUtils.isBlacklistedPlacementBlock(block)) {
                 continue;
             }
-            double[] hit = hitPoint(sx, sy, sz, face);
-            double distance = Math.sqrt(sq(hit[0] - eyeX) + sq(hit[1] - eyeY) + sq(hit[2] - eyeZ));
-            if (distance <= REACH) {
-                return true;
-            }
+            count += stack.field_77994_a;
         }
-        return false;
+        return count;
     }
 
-    private static List<Target> ladderPlan(Object player, Object world, Sim sim,
-                                           Prediction prediction) throws Exception {
-        if (!prediction.landed && sim.y < 0.0D) {
-            return null;
-        }
-        List<double[]> path = sim.positions;
-        if (path.size() < 4) {
-            return null;
-        }
-        for (int tick = Math.min(3, path.size() - 1); tick < path.size(); tick++) {
-            double[] position = path.get(tick);
-            int x = (int) Math.floor(position[0]);
-            int z = (int) Math.floor(position[2]);
-            int y = (int) Math.floor(position[1]);
-            for (int dy = 0; dy <= 2; dy++) {
-                int cellY = y + dy;
-                if (!isAir(world, x, cellY, z)) {
-                    continue;
-                }
-                for (int face = 0; face < 6; face++) {
-                    if (face == UP || face == DOWN) {
-                        continue;
-                    }
-                    int sx = x - FACING[face][0];
-                    int sy = cellY - FACING[face][1];
-                    int sz = z - FACING[face][2];
-                    if (!isSupport(world, sx, sy, sz)) {
-                        continue;
-                    }
-                    double eyeX = posX.getDouble(player);
-                    double eyeY = posY.getDouble(player) + EYE_HEIGHT;
-                    double eyeZ = posZ.getDouble(player);
-                    double[] hit = hitPoint(sx, sy, sz, face);
-                    double distance = Math.sqrt(sq(hit[0] - eyeX) + sq(hit[1] - eyeY) + sq(hit[2] - eyeZ));
-                    if (distance > REACH) {
-                        continue;
-                    }
-                    List<Target> targets = new ArrayList<Target>();
-                    targets.add(new Target(sx, sy, sz, x, cellY, z, face, hit[0], hit[1], hit[2], true));
-                    return targets;
-                }
-            }
-        }
-        return null;
-    }
+    // ---------------------------------------------------------------- helpers
 
-    // --------------------------------------------------------------- item scan
+    private static final class Inputs {
+        float forward;
+        float strafe;
+        boolean jump;
+        boolean sneak;
+        boolean sprint;
 
-    private static int findBlockSlot(Module module, Object player) throws Exception {
-        Object inv = inventory.get(player);
-        if (toggle(module, SET_WHITELIST, false)) {
-            int current = currentItem.getInt(inv);
-            return isPlaceableBlock(getStackInSlot.invoke(inv, current)) ? current : -1;
-        }
-        int current = currentItem.getInt(inv);
-        int fallback = -1;
-        for (int slot = 0; slot < 9; slot++) {
-            Object stack = getStackInSlot.invoke(inv, slot);
-            if (!isPlaceableBlock(stack)) {
-                continue;
-            }
-            String name = displayName(stack);
-            if (isBlacklisted(name) || name.toLowerCase().contains("ladder")) {
-                continue;
-            }
-            if (isPreferred(name)) {
-                return slot;
-            }
-            if (slot == current) {
-                return slot;
-            }
-            if (fallback < 0) {
-                fallback = slot;
-            }
-        }
-        return fallback >= 0 ? fallback : (isPlaceableBlock(getStackInSlot.invoke(inv, current)) ? current : -1);
-    }
-
-    private static int findLadderSlot(Object player) throws Exception {
-        Object inv = inventory.get(player);
-        for (int slot = 0; slot < 9; slot++) {
-            Object stack = getStackInSlot.invoke(inv, slot);
-            if (stack == null) {
-                continue;
-            }
-            Object item = getItemOfStack.invoke(stack);
-            if (item == null || !itemBlockClass.isInstance(item)) {
-                continue;
-            }
-            Object block = getBlockOfItem.invoke(item);
-            if (block != null && isLadder(block)) {
-                return slot;
-            }
-        }
-        return -1;
-    }
-
-    private static boolean isPlaceableBlock(Object stack) throws Exception {
-        if (stack == null) {
-            return false;
-        }
-        Object item = getItemOfStack.invoke(stack);
-        if (item == null || !itemBlockClass.isInstance(item)) {
-            return false;
-        }
-        Object block = getBlockOfItem.invoke(item);
-        if (block == null || block == airBlock) {
-            return false;
-        }
-        Object material = getMaterialOfBlock.invoke(block);
-        return material != null && Boolean.TRUE.equals(isSolidMaterial.invoke(material));
-    }
-
-    private static String displayName(Object stack) {
-        try {
-            Object name = getDisplayName.invoke(stack);
-            return name == null ? "" : name.toString();
-        } catch (Throwable ignored) {
-            return "";
+        static Inputs capture(EntityPlayerSP player) {
+            Inputs in = new Inputs();
+            in.forward = player.field_71158_b.field_78900_b;
+            in.strafe = player.field_71158_b.field_78902_a;
+            in.jump = player.field_71158_b.field_78901_c;
+            in.sneak = player.field_71158_b.field_78899_d;
+            in.sprint = player.func_70051_ag();
+            return in;
         }
     }
 
-    private static boolean isPreferred(String name) {
-        String lower = name.toLowerCase();
-        for (String preferred : PREFERRED_BLOCKS) {
-            if (lower.contains(preferred.toLowerCase())) {
-                return true;
-            }
+    private static Vec3 jitterHitPoint(World world, PlacementTarget target, Vec3 hit) {
+        net.minecraft.util.AxisAlignedBB bounds = ClutchPlacementPathUtils.blockBounds(world, target.supportBlock);
+        double jx = (rng.nextDouble() - 0.5) * 0.24;
+        double jy = (rng.nextDouble() - 0.5) * 0.24;
+        double jz = (rng.nextDouble() - 0.5) * 0.24;
+        double x = hit.field_72450_a;
+        double y = hit.field_72448_b;
+        double z = hit.field_72449_c;
+        EnumFacing facing = target.facing;
+        if (facing == null) {
+            return hit;
         }
-        return false;
+        if (facing.func_82601_c() != 0) {
+            y += jy;
+            z += jz;
+        } else if (facing.func_96559_d() != 0) {
+            x += jx;
+            z += jz;
+        } else {
+            x += jx;
+            y += jy;
+        }
+        double margin = 0.03;
+        x = MathHelper.func_151237_a(x, bounds.field_72340_a + margin, bounds.field_72336_d - margin);
+        y = MathHelper.func_151237_a(y, bounds.field_72338_b + margin, bounds.field_72337_e - margin);
+        z = MathHelper.func_151237_a(z, bounds.field_72339_c + margin, bounds.field_72334_f - margin);
+        return new Vec3(x, y, z);
     }
 
-    private static boolean isBlacklisted(String name) {
-        if (name.isEmpty()) {
-            return false;
+    private static Vec3 faceCenter(World world, PlacementTarget target) {
+        net.minecraft.util.AxisAlignedBB bounds = ClutchPlacementPathUtils.blockBounds(world, target.supportBlock);
+        double x = (bounds.field_72340_a + bounds.field_72336_d) / 2.0;
+        double y = (bounds.field_72338_b + bounds.field_72337_e) / 2.0;
+        double z = (bounds.field_72339_c + bounds.field_72334_f) / 2.0;
+        if (target.facing != null) {
+            x += target.facing.func_82601_c() * 0.45;
+            y += target.facing.func_96559_d() * 0.45;
+            z += target.facing.func_82599_e() * 0.45;
         }
-        String lower = name.toLowerCase();
-        for (String blocked : DEFAULT_BLACKLIST) {
-            if (lower.contains(blocked.toLowerCase())) {
-                return true;
-            }
-        }
-        return false;
+        return new Vec3(x, y, z);
     }
 
-    // ------------------------------------------------------------- world query
-
-    private static boolean isAir(Object world, int x, int y, int z) throws Exception {
-        return Boolean.TRUE.equals(isAirBlock.invoke(world, blockPosCtor.newInstance(x, y, z)));
-    }
-
-    private static boolean isSupport(Object world, int x, int y, int z) throws Exception {
-        if (isAir(world, x, y, z)) {
-            return false;
+    private static float stepAngle(float current, float target, float maxStep) {
+        float delta = ClutchPlacementPathUtils.wrapAngle(target - current);
+        if (Math.abs(delta) <= maxStep) {
+            return target;
         }
-        Object state = getBlockState.invoke(world, blockPosCtor.newInstance(x, y, z));
-        if (state == null) {
-            return false;
-        }
-        Object block = getBlockOfState.invoke(state);
-        if (block == null || block == airBlock) {
-            return false;
-        }
-        Object material = getMaterialOfBlock.invoke(block);
-        return material != null && Boolean.TRUE.equals(isSolidMaterial.invoke(material));
+        return current + Math.signum(delta) * maxStep;
     }
 
-    private static boolean isLadderBlockAt(Object world, int x, int y, int z) throws Exception {
-        Object state = getBlockState.invoke(world, blockPosCtor.newInstance(x, y, z));
-        if (state == null) {
-            return false;
-        }
-        Object block = getBlockOfState.invoke(state);
-        return block != null && isLadder(block);
-    }
-
-    private static boolean isLadder(Object block) throws Exception {
-        Object name = getBlockName.invoke(block);
-        return name != null && name.toString().toLowerCase().contains("ladder");
-    }
-
-    private static boolean isLadderAt(Object world, Object player) throws Exception {
-        try {
-            double x = posX.getDouble(player);
-            double y = posY.getDouble(player);
-            double z = posZ.getDouble(player);
-            return isLadderBlockAt(world, (int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static boolean isSolid(Object world, int x, int y, int z) throws Exception {
-        return isSupport(world, x, y, z);
-    }
-
-    private static double[] hitPoint(int sx, int sy, int sz, int face) {
-        double x = sx + 0.5D;
-        double y = sy + 0.5D;
-        double z = sz + 0.5D;
-        switch (face) {
-            case UP:
-                y = sy + 1.0D;
-                break;
-            case DOWN:
-                y = sy;
-                break;
-            case NORTH:
-                z = sz;
-                break;
-            case SOUTH:
-                z = sz + 1.0D;
-                break;
-            case WEST:
-                x = sx;
-                break;
-            case EAST:
-                x = sx + 1.0D;
-                break;
-            default:
-                break;
-        }
-        return new double[] {x, y, z};
-    }
-
-    private static double[] aim(double eyeX, double eyeY, double eyeZ, double tx, double ty, double tz) {
-        double dx = tx - eyeX;
-        double dy = ty - eyeY;
-        double dz = tz - eyeZ;
-        double horizontal = Math.sqrt(dx * dx + dz * dz);
-        double yaw = Math.toDegrees(Math.atan2(dz, dx)) - 90.0D;
-        double pitch = -Math.toDegrees(Math.atan2(dy, horizontal));
-        return new double[] {wrap(yaw), wrap(pitch)};
-    }
-
-    private static String key(int x, int y, int z) {
-        return x + ":" + y + ":" + z;
-    }
-
-    // ------------------------------------------------------------ simulation
-
-    private static final class Prediction {
-        boolean landed;
-        int tick;
-        int blockY;
-    }
-
-    /**
-     * Small 1.8.9 player simulation: gravity, friction, walk/sprint speed and
-     * full-block collision.  Used to predict where the player will land, and to
-     * give the planner the future feet positions.
-     */
-    private static final class Sim {
-        double x;
-        double y;
-        double z;
-        double mx;
-        double my;
-        double mz;
-        boolean onGround;
-        boolean sprinting;
-        float yaw;
-        int jumpTicks;
-        final List<double[]> positions = new ArrayList<double[]>();
-
-        Sim(Object player) throws Exception {
-            x = posX.getDouble(player);
-            y = posY.getDouble(player);
-            z = posZ.getDouble(player);
-            mx = motionX.getDouble(player);
-            my = motionY.getDouble(player);
-            mz = motionZ.getDouble(player);
-            onGround = Clutch.onGround.getBoolean(player);
-            yaw = rotationYaw.getFloat(player);
-            positions.add(new double[] {x, y, z});
-        }
-
-        Prediction predict(Object world) throws Exception {
-            Prediction prediction = new Prediction();
-            for (int tick = 1; tick <= PREDICT_TICKS; tick++) {
-                step(world, false, false, false);
-                positions.add(new double[] {x, y, z});
-                if (onGround) {
-                    prediction.landed = true;
-                    prediction.tick = tick;
-                    prediction.blockY = (int) Math.floor(y) - 1;
-                    return prediction;
-                }
-                if (y < -8.0D) {
-                    prediction.landed = false;
-                    prediction.tick = tick;
-                    return prediction;
-                }
-            }
-            prediction.landed = false;
-            prediction.tick = PREDICT_TICKS;
-            return prediction;
-        }
-
-        void step(Object world, boolean forward, boolean backward, boolean jump) throws Exception {
-            if (jumpTicks > 0) {
-                jumpTicks--;
-            }
-            double accel = onGround ? 0.1D : 0.02D;
-            if (sprinting) {
-                accel *= 1.3D;
-            }
-            double input = forward && !backward ? 1.0D : (!forward && backward ? -1.0D : 0.0D);
-            if (input != 0.0D) {
-                double radians = Math.toRadians(yaw);
-                mx += input * -Math.sin(radians) * accel;
-                mz += input * Math.cos(radians) * accel;
-            }
-            if (jump && onGround) {
-                my = 0.42D;
-                onGround = false;
-            }
-            my = (my - 0.08D) * 0.98D;
-            double friction = onGround ? 0.546D : 0.91D;
-            mx *= friction;
-            mz *= friction;
-            if (Math.abs(mx) < 0.005D) {
-                mx = 0.0D;
-            }
-            if (Math.abs(mz) < 0.005D) {
-                mz = 0.0D;
-            }
-            onGround = false;
-            y += my;
-            if (collides(world, x, y, z)) {
-                y -= my;
-                my = 0.0D;
-                if (my <= 0.0D) {
-                    onGround = true;
-                }
-            }
-            x += mx;
-            if (collides(world, x, y, z)) {
-                x -= mx;
-                mx = 0.0D;
-            }
-            z += mz;
-            if (collides(world, x, y, z)) {
-                z -= mz;
-                mz = 0.0D;
-            }
-            if (onGround) {
-                my = Math.max(my, 0.0D);
-            }
-        }
-
-        private boolean collides(Object world, double px, double py, double pz) throws Exception {
-            double minX = px - WIDTH / 2.0D;
-            double maxX = px + WIDTH / 2.0D;
-            double minY = py;
-            double maxY = py + HEIGHT;
-            double minZ = pz - WIDTH / 2.0D;
-            double maxZ = pz + WIDTH / 2.0D;
-            int fromX = (int) Math.floor(minX);
-            int toX = (int) Math.floor(maxX);
-            int fromY = (int) Math.floor(minY);
-            int toY = (int) Math.floor(maxY);
-            int fromZ = (int) Math.floor(minZ);
-            int toZ = (int) Math.floor(maxZ);
-            for (int bx = fromX; bx <= toX; bx++) {
-                for (int by = fromY; by <= toY; by++) {
-                    for (int bz = fromZ; bz <= toZ; bz++) {
-                        if (!isSolid(world, bx, by, bz)) {
-                            continue;
-                        }
-                        if (maxX > bx && minX < bx + 1.0D
-                                && maxY > by && minY < by + 1.0D
-                                && maxZ > bz && minZ < bz + 1.0D) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        }
-    }
-
-    private static final class Target {
-        final int sx;
-        final int sy;
-        final int sz;
-        final int px;
-        final int py;
-        final int pz;
-        final int face;
-        final double hx;
-        final double hy;
-        final double hz;
-        final boolean ladder;
-
-        Target(int sx, int sy, int sz, int px, int py, int pz, int face,
-               double hx, double hy, double hz, boolean ladder) {
-            this.sx = sx;
-            this.sy = sy;
-            this.sz = sz;
-            this.px = px;
-            this.py = py;
-            this.pz = pz;
-            this.face = face;
-            this.hx = hx;
-            this.hy = hy;
-            this.hz = hz;
-            this.ladder = ladder;
-        }
-    }
-
-    // ------------------------------------------------------------- settings
-
-    private static double setting(Module module, String name, double fallback) {
+    private static boolean flag(Module module, String name, boolean def) {
         if (module == null) {
-            return fallback;
+            return def;
         }
         for (Setting setting : module.settings) {
-            if (setting instanceof SliderSetting && name.equalsIgnoreCase(setting.name)) {
-                return ((SliderSetting) setting).value;
+            if (!name.equals(setting.name)) {
+                continue;
             }
-        }
-        return fallback;
-    }
-
-    private static boolean toggle(Module module, String name, boolean fallback) {
-        if (module == null) {
-            return fallback;
-        }
-        for (Setting setting : module.settings) {
-            if (setting instanceof ButtonSetting && name.equalsIgnoreCase(setting.name)) {
+            if (setting instanceof ButtonSetting) {
                 return ((ButtonSetting) setting).enabled;
             }
         }
-        return fallback;
+        return def;
     }
 
-    private static boolean debug(Module module) {
-        return toggle(module, SET_DEBUG, false);
-    }
-
-    private static void log(String message) {
-        System.out.println(message);
-    }
-
-    private static double wrap(double angle) {
-        angle = angle % 360.0D;
-        if (angle >= 180.0D) {
-            angle -= 360.0D;
+    private static double num(Module module, String name, double def) {
+        if (module == null) {
+            return def;
         }
-        if (angle < -180.0D) {
-            angle += 360.0D;
-        }
-        return angle;
-    }
-
-    private static double sq(double value) {
-        return value * value;
-    }
-
-    // ------------------------------------------------------------- reflection
-
-    private static boolean resolve() {
-        if (resolved) {
-            return available;
-        }
-        resolved = true;
-        try {
-            mcClass = Class.forName("net.minecraft.client.Minecraft");
-            getMinecraft = method(mcClass, new String[] {"func_71410_x", "getMinecraft"});
-            thePlayer = field(mcClass, "field_71439_g", "thePlayer");
-            theWorld = field(mcClass, "field_71441_e", "theWorld");
-            currentScreen = field(mcClass, "field_71462_r", "currentScreen");
-            playerController = field(mcClass, "field_71442_b", "playerController");
-
-            Class<?> entity = Class.forName("net.minecraft.entity.Entity");
-            posX = field(entity, "field_70165_t", "posX");
-            posY = field(entity, "field_70163_u", "posY");
-            posZ = field(entity, "field_70161_v", "posZ");
-            motionX = field(entity, "field_70159_w", "motionX");
-            motionY = field(entity, "field_70181_x", "motionY");
-            motionZ = field(entity, "field_70179_y", "motionZ");
-            onGround = field(entity, "field_70122_E", "onGround");
-            rotationYaw = field(entity, "field_70177_z", "rotationYaw");
-            rotationPitch = field(entity, "field_70125_A", "rotationPitch");
-            fallDistance = field(entity, "field_70143_R", "fallDistance");
-            isInWater = field(entity, "field_70171_ac", "inWater");
-
-            Class<?> living = Class.forName("net.minecraft.entity.EntityLivingBase");
-            getHealth = method(living, new String[] {"func_110143_aJ", "getHealth"});
-
-            Class<?> playerClass = Class.forName("net.minecraft.entity.player.EntityPlayer");
-            inventory = field(playerClass, "field_71071_by", "inventory");
-            moveForwardInput = field(Class.forName("net.minecraft.util.MovementInput"),
-                    "field_78900_b", "moveForward");
-            moveStrafeInput = field(Class.forName("net.minecraft.util.MovementInput"),
-                    "field_78902_a", "moveStrafe");
-
-            Class<?> inventoryClass = Class.forName("net.minecraft.entity.player.InventoryPlayer");
-            currentItem = field(inventoryClass, "field_70461_c", "currentItem");
-            getStackInSlot = method(inventoryClass, new String[] {"func_70301_a", "getStackInSlot"}, int.class);
-
-            Class<?> itemStackClass = Class.forName("net.minecraft.item.ItemStack");
-            getItemOfStack = method(itemStackClass, new String[] {"func_77973_b", "getItem"});
-            getDisplayName = method(itemStackClass, new String[] {"func_82833_r", "getDisplayName"});
-            itemBlockClass = Class.forName("net.minecraft.item.ItemBlock");
-            getBlockOfItem = method(itemBlockClass, new String[] {"func_179223_d", "getBlock"});
-
-            Class<?> worldClass = Class.forName("net.minecraft.world.World");
-            isAirBlock = method(worldClass, new String[] {"func_175623_d", "isAirBlock"}, blockPos());
-            getBlockState = method(worldClass, new String[] {"func_180495_p", "getBlockState"}, blockPos());
-
-            Class<?> stateClass = Class.forName("net.minecraft.block.state.IBlockState");
-            getBlockOfState = method(stateClass, new String[] {"func_177230_c", "getBlock"});
-
-            Class<?> blockClass = Class.forName("net.minecraft.block.Block");
-            getMaterialOfBlock = method(blockClass, new String[] {"func_149688_o", "getMaterial"});
-            getBlockName = method(blockClass, new String[] {"func_149739_a", "getUnlocalizedName"});
-
-            Class<?> materialClass = Class.forName("net.minecraft.block.material.Material");
-            isSolidMaterial = method(materialClass, new String[] {"func_76218_k", "isSolid"});
-
-            Class<?> blocksClass = Class.forName("net.minecraft.init.Blocks");
-            airBlock = staticField(blocksClass, "field_150350_a", "air");
-
-            Class<?> controllerClass = Class.forName("net.minecraft.client.multiplayer.PlayerControllerMP");
-            rightClick = method(controllerClass, new String[] {"func_178890_a", "onPlayerRightClick"},
-                    Class.forName("net.minecraft.client.entity.EntityPlayerSP"),
-                    Class.forName("net.minecraft.client.multiplayer.WorldClient"),
-                    itemStackClass, blockPos(), enumFacing(), vec3());
-
-            available = true;
-        } catch (Throwable t) {
-            available = false;
-            System.err.println("[Clutch] unavailable: " + t);
-        }
-        return available;
-    }
-
-    private static Class<?> blockPos() throws Exception {
-        if (blockPosClass == null) {
-            blockPosClass = Class.forName("net.minecraft.util.BlockPos");
-            blockPosCtor = blockPosClass.getConstructor(int.class, int.class, int.class);
-        }
-        return blockPosClass;
-    }
-
-    private static Class<?> vec3() throws Exception {
-        if (vec3Class == null) {
-            vec3Class = Class.forName("net.minecraft.util.Vec3");
-            vec3Ctor = vec3Class.getConstructor(double.class, double.class, double.class);
-            initFace();
-        }
-        return vec3Class;
-    }
-
-    private static Class<?> enumFacing() throws Exception {
-        initFace();
-        return enumFacingClass;
-    }
-
-    private static void initFace() throws Exception {
-        if (enumFacingClass != null) {
-            return;
-        }
-        enumFacingClass = Class.forName("net.minecraft.util.EnumFacing");
-        Object values = enumFacingClass.getMethod("values").invoke(null);
-        int length = java.lang.reflect.Array.getLength(values);
-        facings = new Object[length];
-        for (int index = 0; index < length; index++) {
-            facings[index] = java.lang.reflect.Array.get(values, index);
-        }
-    }
-
-    private static Field field(Class<?> owner, String... names) throws Exception {
-        for (String name : names) {
-            for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
-                try {
-                    Field field = current.getDeclaredField(name);
-                    field.setAccessible(true);
-                    return field;
-                } catch (NoSuchFieldException ignored) {
-                    // try the next name or the superclass
-                }
+        for (Setting setting : module.settings) {
+            if (!name.equals(setting.name)) {
+                continue;
+            }
+            if (setting instanceof SliderSetting) {
+                return ((SliderSetting) setting).value;
             }
         }
-        throw new NoSuchFieldException(names.length > 0 ? names[0] : "field");
-    }
-
-    private static Object staticField(Class<?> owner, String... names) throws Exception {
-        return field(owner, names).get(null);
-    }
-
-    private static Method method(Class<?> owner, String[] names, Class<?>... params) throws Exception {
-        for (String name : names) {
-            for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
-                try {
-                    Method method = current.getDeclaredMethod(name, params);
-                    method.setAccessible(true);
-                    return method;
-                } catch (NoSuchMethodException ignored) {
-                    // try the next name or the superclass
-                }
-            }
-        }
-        throw new NoSuchMethodException(names.length > 0 ? names[0] : "method");
+        return def;
     }
 }

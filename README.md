@@ -115,11 +115,25 @@ The smoke test starts a dummy JVM, injects the built DLL, verifies class
 definition, in-memory asset serving, native registration, `init()`,
 `selfDestruct()`, and clean unload.
 
-## Known limitation
+## Runtime Mixin
 
-Injection happens after Forge has started, so mixin transformers cannot be
-applied at runtime. Mixin implementation classes are not packed; only the three
-accessor interfaces used by ordinary client code are retained. Behaviour that
-depends on mixin-injected members may therefore be missing. A test against a
-real Forge client is still required; only the dummy-JVM smoke test has run in
-this environment.
+Injection happens after Forge has started. The payload therefore defines only
+the injector classes and the SpongePowered Mixin runtime at first. Mixin is
+booted on the game classloader, and every other payload class is left for
+`LaunchClassLoader` to load through the Mixin transformer. This applies the
+Minecraft mixins and the client's own mixins (Hooks, ModuleManager, KillAura,
+HitSelect) to classes that load after injection.
+
+Classes that were already loaded before injection (Minecraft, EntityRenderer,
+FontRenderer, ItemRenderer, ...) cannot be transformed. Their mixins are skipped
+because the generated `clickgui.mixins.json` has `required: false`. NoHurtCam
+has a fallback on `TickEvent.RenderTickEvent` that hides the local player's
+`hurtTime` during rendering.
+
+Inject at the main menu before joining a world, so `EntityPlayerSP`,
+`NetworkManager`, `EntityLivingBase` and the other gameplay classes load after
+Mixin starts. If you inject while already in a world, restart the game and
+inject at the main menu; hooks for already-loaded classes cannot apply.
+
+Only the dummy-JVM smoke test has run in this environment. A real Forge client
+test is still required for gameplay behaviour.

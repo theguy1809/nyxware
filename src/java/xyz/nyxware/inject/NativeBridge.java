@@ -19,6 +19,16 @@ public final class NativeBridge {
     /** Returns true while NyxwarePayload.dll is resident. */
     public static native boolean isLoaded();
 
+    /**
+     * Returns the raw class bytes the DLL defined for an internal class name
+     * (for example "xyz/nyxware/mixin/MixinEntityPlayerSP"), or null.
+     * Mixin reads mixin classes from LaunchClassLoader's resource cache.
+     */
+    public static native byte[] payloadClassBytes(String internalName);
+
+    /** Returns the internal names of every class embedded in the DLL. */
+    public static native String[] payloadClassNames();
+
     public static boolean available() {
         try {
             return isLoaded();
@@ -32,6 +42,22 @@ public final class NativeBridge {
             signalUnload();
         } catch (Throwable ignored) {
             // Standalone/development mode: no native DLL attached.
+        }
+    }
+
+    public static byte[] classBytesOrNull(String internalName) {
+        try {
+            return payloadClassBytes(internalName);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String[] classNamesOrNull() {
+        try {
+            return payloadClassNames();
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 }

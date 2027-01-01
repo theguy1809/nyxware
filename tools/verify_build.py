@@ -173,12 +173,13 @@ def main():
     print('Payload table: %d classes, %d bytecode bytes, class names in DLL: %d/%d' % (
         len(entries), total, len(entries) - len(missing), len(entries)))
     root = 'xyz/' + args.brand + '/'
-    foreign = [name for _, _, name in entries if not name.startswith(root)]
+    allowed = (root, 'org/spongepowered/asm/')
+    foreign = [name for _, _, name in entries if not name.startswith(allowed)]
     if foreign:
-        errors.append('%d payload classes are outside %s: %s' % (
+        errors.append('%d payload classes are outside %s or org/spongepowered/asm/: %s' % (
             len(foreign), root, ', '.join(foreign[:5])))
     else:
-        print('Payload package: every class lives in %s' % root)
+        print('Payload packages: client classes in %s, Mixin runtime in org/spongepowered/asm/' % root)
     if not any(name.endswith('/ClientBootstrap') for _, _, name in entries):
         errors.append('ClientBootstrap is missing from the payload manifest')
     if not any(name.endswith('/MemoryAssets') for _, _, name in entries):

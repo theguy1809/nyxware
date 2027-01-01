@@ -16,6 +16,7 @@ import net.minecraft.world.World;
 import net.minecraftforge.client.event.RenderWorldLastEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import xyz.nyxware.client.Chat;
+import xyz.nyxware.client.Legit;
 import xyz.nyxware.module.Category;
 import xyz.nyxware.module.Module;
 import xyz.nyxware.module.ModuleManager;
@@ -45,6 +46,7 @@ public class BlinkModule extends Module {
     public static ButtonSetting autoSend;
     public static SliderSetting sendThreshold;
     public static ButtonSetting showBlinkTicks;
+    public static ButtonSetting legit;
 
     public static volatile boolean blinking;
     public static int textTicks;
@@ -53,9 +55,11 @@ public class BlinkModule extends Module {
     private static float halfWidth;
     private static long startedAt;
     private static long stoppedAt;
+    private static long legitDeadline;
     public static EntityOtherPlayerMP ghost;
 
     private static final List<double[]> trail = new ArrayList<double[]>();
+    private static final Object LOCK = new Object();
     private static final List<Packet<?>> incoming = new ArrayList<Packet<?>>();
     private static volatile boolean replaying;
 
@@ -73,6 +77,11 @@ public class BlinkModule extends Module {
         autoSend = (ButtonSetting) ModuleManager.setting(this, "Auto send");
         sendThreshold = (SliderSetting) ModuleManager.setting(this, "Send threshold");
         showBlinkTicks = (ButtonSetting) ModuleManager.setting(this, "Show blink ticks");
+        legit = (ButtonSetting) ModuleManager.setting(this, "Legit");
+    }
+
+    private static boolean legitOn() {
+        return legit != null && legit.isToggled();
     }
 
     @Override
@@ -91,7 +100,9 @@ public class BlinkModule extends Module {
     public void onEnable() {
         Minecraft mc = Minecraft.func_71410_x();
         trail.clear();
-        incoming.clear();
+        synchronized (LOCK) {
+            incoming.clear();
+        }
         choked = 0;
         setBlinking(true);
         if (spawnFake != null && spawnFake.enabled && mc.field_71441_e != null && mc.field_71439_g != null) {
@@ -107,6 +118,23 @@ public class BlinkModule extends Module {
         replayIncoming();
         ghost = null;
         trail.clear();
+    }
+
+    @Override
+    public void guiButtonToggled(ButtonSetting setting) {
+        if (setting != spawnFake || !this.isEnabled()) {
+            return;
+        }
+        if (setting.enabled) {
+            Minecraft mc = Minecraft.func_71410_x();
+            if (ghost == null && mc != null && mc.field_71441_e != null && mc.field_71439_g != null) {
+                ghost = new EntityOtherPlayerMP((World) mc.field_71441_e, mc.field_71439_g.func_146103_bH());
+                ghost.func_145769_d(-170);
+                ghost.func_82149_j((Entity) mc.field_71439_g);
+            }
+        } else {
+            ghost = null;
+        }
     }
 
     @Override
@@ -131,6 +159,11 @@ public class BlinkModule extends Module {
         }
         if (autoSend != null && autoSend.enabled && sendThreshold != null) {
             double limit = sendThreshold.getInput();
+            if (legitOn()) {
+                limit *= Legit.spread(0.20);
+                // Legit: never hold a large burst of packets.
+                limit = Math.min(limit, 20.0);
+            }
             if (limit > 0.0 && (double) choked >= limit) {
                 instance.disable();
             }
@@ -146,6 +179,11 @@ public class BlinkModule extends Module {
 
     @Override
     public void onPacketQueueTick() {
+        if (blinking && legitOn() && instance != null
+                && System.currentTimeMillis() >= legitDeadline) {
+            instance.disable();
+            return;
+        }
         textTicks++;
         text = String.valueOf(textTicks);
         halfWidth = (float) Minecraft.func_71410_x().field_71466_p.func_78256_a(text) / 2.0f - 0.5f;
@@ -198,12 +236,16 @@ public class BlinkModule extends Module {
             if (!blinking) {
                 blinking = true;
                 startedAt = System.currentTimeMillis();
+                legitDeadline = legitOn()
+                        ? startedAt + 300L + (long) (Math.random() * 700.0)
+                        : 0L;
                 textTicks = 0;
                 PacketQueue.open();
             }
         } else if (blinking) {
             blinking = false;
             stoppedAt = System.currentTimeMillis();
+            legitDeadline = 0L;
             PacketQueue.close();
         }
     }
@@ -218,7 +260,9 @@ public class BlinkModule extends Module {
             return false;
         }
         try {
-            incoming.add(packet);
+            synchronized (LOCK) {
+                incoming.add(packet);
+            }
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -226,11 +270,14 @@ public class BlinkModule extends Module {
     }
 
     private static void replayIncoming() {
-        if (incoming.isEmpty()) {
-            return;
+        List<Packet<?>> copy;
+        synchronized (LOCK) {
+            if (incoming.isEmpty()) {
+                return;
+            }
+            copy = new ArrayList<Packet<?>>(incoming);
+            incoming.clear();
         }
-        List<Packet<?>> copy = new ArrayList<Packet<?>>(incoming);
-        incoming.clear();
         replaying = true;
         try {
             for (Packet<?> packet : copy) {

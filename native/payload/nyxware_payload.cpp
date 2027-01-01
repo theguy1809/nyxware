@@ -225,10 +225,77 @@ static jboolean JNICALL native_is_loaded(JNIEnv *env, jclass bridge) {
     return g_unload_requested == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
+typedef struct RetainedClass {
+    unsigned char *bytes;
+} RetainedClass;
+
+static RetainedClass *g_retained = NULL;
+static jint g_retained_count = 0;
+
+static jbyteArray JNICALL native_payload_class_bytes(JNIEnv *env, jclass bridge,
+        jstring internal_name) {
+    const char *name;
+    unsigned int index;
+    jbyteArray result;
+
+    (void)bridge;
+    if (internal_name == NULL) {
+        return NULL;
+    }
+    name = env->GetStringUTFChars(internal_name, NULL);
+    if (name == NULL) {
+        return NULL;
+    }
+    result = NULL;
+    for (index = 0; index < kPayloadClassCount; index++) {
+        if (strcmp(kPayloadClasses[index].name, name) != 0) {
+            continue;
+        }
+        if (g_retained != NULL && g_retained[index].bytes != NULL) {
+            result = env->NewByteArray((jsize)kPayloadClasses[index].length);
+            if (result != NULL) {
+                env->SetByteArrayRegion(result, 0,
+                        (jsize)kPayloadClasses[index].length,
+                        (const jbyte *)g_retained[index].bytes);
+            }
+        }
+        break;
+    }
+    env->ReleaseStringUTFChars(internal_name, name);
+    return result;
+}
+
+static jobjectArray JNICALL native_payload_class_names(JNIEnv *env, jclass bridge) {
+    jclass string_class;
+    jobjectArray result;
+    unsigned int index;
+
+    (void)bridge;
+    string_class = env->FindClass("java/lang/String");
+    if (string_class == NULL) {
+        return NULL;
+    }
+    result = env->NewObjectArray((jsize)kPayloadClassCount, string_class, NULL);
+    if (result != NULL) {
+        for (index = 0; index < kPayloadClassCount; index++) {
+            jstring name = env->NewStringUTF(kPayloadClasses[index].name);
+            if (name == NULL) {
+                env->DeleteLocalRef(result);
+                result = NULL;
+                break;
+            }
+            env->SetObjectArrayElement(result, (jsize)index, name);
+            env->DeleteLocalRef(name);
+        }
+    }
+    env->DeleteLocalRef(string_class);
+    return result;
+}
+
 /* Defined after the loader is resolved so it can load the class through
  * LaunchClassLoader rather than the system loader. */
 static int install_native_bridge(JNIEnv *env, jobject loader) {
-    JNINativeMethod methods[2];
+    JNINativeMethod methods[4];
     jclass bridge;
     jclass global;
     jint result;
@@ -245,8 +312,14 @@ static int install_native_bridge(JNIEnv *env, jobject loader) {
     methods[1].name = (char *)"isLoaded";
     methods[1].signature = (char *)"()Z";
     methods[1].fnPtr = (void *)native_is_loaded;
+    methods[2].name = (char *)"payloadClassBytes";
+    methods[2].signature = (char *)"(Ljava/lang/String;)[B";
+    methods[2].fnPtr = (void *)native_payload_class_bytes;
+    methods[3].name = (char *)"payloadClassNames";
+    methods[3].signature = (char *)"()[Ljava/lang/String;";
+    methods[3].fnPtr = (void *)native_payload_class_names;
 
-    result = env->RegisterNatives(bridge, methods, 2);
+    result = env->RegisterNatives(bridge, methods, 4);
     if (result != JNI_OK) {
         log_pending_exception(env, "RegisterNatives NativeBridge");
         env->DeleteLocalRef(bridge);
@@ -260,7 +333,7 @@ static int install_native_bridge(JNIEnv *env, jobject loader) {
         return 0;
     }
     g_bridge_class = global;
-    log_message("INFO", "NativeBridge.signalUnload/isLoaded registered");
+    log_message("INFO", "NativeBridge.signalUnload/isLoaded/payloadClassBytes/payloadClassNames registered");
     return 1;
 }
 
@@ -279,13 +352,6 @@ static void uninstall_native_bridge(JNIEnv *env) {
 /* ------------------------------------------------------------------------- */
 /* Payload definition                                                        */
 /* ------------------------------------------------------------------------- */
-
-typedef struct RetainedClass {
-    unsigned char *bytes;
-} RetainedClass;
-
-static RetainedClass *g_retained = NULL;
-static jint g_retained_count = 0;
 
 static void free_retained_classes(void) {
     jint index;
@@ -324,24 +390,173 @@ static void internal_to_binary(const char *internal, char *output,
     output[index] = '\0';
 }
 
+/* Returns the classloader that loaded LaunchClassLoader itself.  That loader
+ * owns the game libraries and Launch, and is the parent LaunchClassLoader
+ * delegates excluded packages (such as org.spongepowered.asm.*) to. */
+static jobject get_game_classloader(JNIEnv *env, jobject launch_loader) {
+    jclass class_class;
+    jclass loader_class;
+    jmethodID get_class_loader;
+    jobject game_loader;
+
+    class_class = env->FindClass("java/lang/Class");
+    if (class_class == NULL) {
+        log_pending_exception(env, "FindClass java/lang/Class");
+        return NULL;
+    }
+    get_class_loader = env->GetMethodID(class_class, "getClassLoader",
+            "()Ljava/lang/ClassLoader;");
+    if (get_class_loader == NULL) {
+        log_pending_exception(env, "GetMethodID Class.getClassLoader");
+        env->DeleteLocalRef(class_class);
+        return NULL;
+    }
+    loader_class = env->GetObjectClass(launch_loader);
+    if (loader_class == NULL) {
+        log_pending_exception(env, "GetObjectClass LaunchClassLoader");
+        env->DeleteLocalRef(class_class);
+        return NULL;
+    }
+    game_loader = env->CallObjectMethod((jobject)loader_class, get_class_loader);
+    if (env->ExceptionCheck()) {
+        log_pending_exception(env, "LaunchClassLoader.getClassLoader");
+        env->DeleteLocalRef(loader_class);
+        env->DeleteLocalRef(class_class);
+        return NULL;
+    }
+    env->DeleteLocalRef(loader_class);
+    if (game_loader == NULL) {
+        jmethodID get_system;
+        get_system = env->GetStaticMethodID(class_class,
+                "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+        if (get_system == NULL) {
+            log_pending_exception(env, "GetStaticMethodID getSystemClassLoader");
+            env->DeleteLocalRef(class_class);
+            return NULL;
+        }
+        game_loader = env->CallStaticObjectMethod(class_class, get_system);
+        if (env->ExceptionCheck()) {
+            log_pending_exception(env, "getSystemClassLoader");
+            env->DeleteLocalRef(class_class);
+            return NULL;
+        }
+    }
+    env->DeleteLocalRef(class_class);
+    return game_loader;
+}
+
+/* Returns the protection domain of Launch, or NULL when it cannot be
+ * resolved.  JNI DefineClass gives payload classes a null CodeSource, which
+ * makes MixinPlatformManager.init() fail on getCodeSource().getLocation(). */
+static jobject get_payload_protection_domain(JNIEnv *env, jobject game_loader) {
+    jclass class_loader_class;
+    jclass class_class;
+    jmethodID load_class;
+    jmethodID get_protection_domain;
+    jstring launch_name;
+    jobject launch_class;
+    jobject domain;
+
+    class_loader_class = env->FindClass("java/lang/ClassLoader");
+    if (class_loader_class == NULL) {
+        env->ExceptionClear();
+        return NULL;
+    }
+    load_class = env->GetMethodID(class_loader_class, "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;");
+    class_class = env->FindClass("java/lang/Class");
+    if (load_class == NULL || class_class == NULL) {
+        env->ExceptionClear();
+        if (class_class != NULL) env->DeleteLocalRef(class_class);
+        env->DeleteLocalRef(class_loader_class);
+        return NULL;
+    }
+    get_protection_domain = env->GetMethodID(class_class, "getProtectionDomain",
+            "()Ljava/security/ProtectionDomain;");
+    if (get_protection_domain == NULL) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(class_class);
+        env->DeleteLocalRef(class_loader_class);
+        return NULL;
+    }
+    launch_name = env->NewStringUTF("net.minecraft.launchwrapper.Launch");
+    launch_class = env->CallObjectMethod(game_loader, load_class, launch_name);
+    env->DeleteLocalRef(launch_name);
+    if (env->ExceptionCheck() || launch_class == NULL) {
+        env->ExceptionClear();
+        if (launch_class != NULL) env->DeleteLocalRef(launch_class);
+        env->DeleteLocalRef(class_class);
+        env->DeleteLocalRef(class_loader_class);
+        return NULL;
+    }
+    domain = env->CallObjectMethod(launch_class, get_protection_domain);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        domain = NULL;
+    }
+    if (launch_class != NULL) env->DeleteLocalRef(launch_class);
+    env->DeleteLocalRef(class_class);
+    env->DeleteLocalRef(class_loader_class);
+    return domain;
+}
+
+/* Bootstrap classes must exist before Mixin can start.  Every other payload
+ * class is left undefined so LaunchClassLoader loads it through the Mixin
+ * transformer after the runtime is ready (this also lets client mixins
+ * target the client's own classes, such as Hooks and KillAuraModule). */
+static int is_bootstrap_class(const char *name) {
+    return strncmp(name, "xyz/nyxware/inject/", 19) == 0
+            || strncmp(name, "org/spongepowered/", 18) == 0;
+}
+
 static int define_payload(JNIEnv *env, jobject loader) {
     unsigned int index;
     unsigned int failures = 0;
+    unsigned int deferred = 0;
+    jobject system_loader;
+    jobject protection_domain;
+    jclass class_loader_class;
+    jmethodID define_class = NULL;
+
+    system_loader = get_game_classloader(env, loader);
+    if (system_loader == NULL) {
+        log_message("ERROR", "game classloader is unavailable");
+        return 0;
+    }
+    protection_domain = get_payload_protection_domain(env, system_loader);
+    class_loader_class = env->FindClass("java/lang/ClassLoader");
+    if (protection_domain != NULL && class_loader_class != NULL) {
+        define_class = env->GetMethodID(class_loader_class, "defineClass",
+                "(Ljava/lang/String;[BIILjava/security/ProtectionDomain;)Ljava/lang/Class;");
+        if (define_class == NULL) {
+            env->ExceptionClear();
+            log_message("WARN", "ClassLoader.defineClass(ProtectionDomain) unavailable; using JNI DefineClass");
+        }
+    } else {
+        env->ExceptionClear();
+    }
+    if (class_loader_class != NULL) env->DeleteLocalRef(class_loader_class);
 
     g_retained = (RetainedClass *)calloc(kPayloadClassCount, sizeof(RetainedClass));
     if (g_retained == NULL) {
         log_message("ERROR", "out of memory for payload buffers");
+        env->DeleteLocalRef(system_loader);
         return 0;
     }
     g_retained_count = (jint)kPayloadClassCount;
 
-    log_message("INFO", "defining %u payload classes into LaunchClassLoader",
+    log_message("INFO", "preparing %u payload classes (bootstrapping injector and Mixin runtime)",
             (unsigned)kPayloadClassCount);
     for (index = 0; index < kPayloadClassCount; index++) {
         const NyxwarePayloadClass *entry = &kPayloadClasses[index];
         unsigned char *buffer;
         unsigned int offset;
         jclass defined;
+        jobject target_loader = loader;
+
+        if (strncmp(entry->name, "org/spongepowered/", 18) == 0) {
+            target_loader = system_loader;
+        }
 
         if (entry->length == 0) {
             log_message("ERROR", "payload class %s has no bytecode", entry->name);
@@ -359,8 +574,40 @@ static int define_payload(JNIEnv *env, jobject loader) {
         }
         g_retained[index].bytes = buffer;
 
-        defined = env->DefineClass(entry->name, loader,
-                (const jbyte *)buffer, (jint)entry->length);
+        if (!is_bootstrap_class(entry->name)) {
+            deferred++;
+            continue;
+        }
+
+        defined = NULL;
+        if (define_class != NULL && protection_domain != NULL) {
+            char binary_name[512];
+            jstring java_name;
+            jbyteArray java_bytes;
+
+            internal_to_binary(entry->name, binary_name, sizeof(binary_name));
+            java_name = env->NewStringUTF(binary_name);
+            java_bytes = env->NewByteArray((jsize)entry->length);
+            if (java_name != NULL && java_bytes != NULL) {
+                env->SetByteArrayRegion(java_bytes, 0, (jsize)entry->length,
+                        (const jbyte *)buffer);
+                defined = (jclass)env->CallObjectMethod(target_loader, define_class,
+                        java_name, java_bytes, (jint)0, (jint)entry->length,
+                        protection_domain);
+            }
+            if (java_name != NULL) env->DeleteLocalRef(java_name);
+            if (java_bytes != NULL) env->DeleteLocalRef(java_bytes);
+            if (env->ExceptionCheck()) {
+                jthrowable throwable = env->ExceptionOccurred();
+                env->ExceptionClear();
+                if (throwable != NULL) env->DeleteLocalRef(throwable);
+                defined = NULL;
+            }
+        }
+        if (defined == NULL && define_class == NULL) {
+            defined = env->DefineClass(entry->name, target_loader,
+                    (const jbyte *)buffer, (jint)entry->length);
+        }
         if (defined == NULL) {
             /* A previous, partially completed injection may already have
              * defined this class.  Reuse it instead of aborting the retry. */
@@ -378,7 +625,7 @@ static int define_payload(JNIEnv *env, jobject loader) {
                 strcpy(error, "unknown link error");
             }
             internal_to_binary(entry->name, binary_name, sizeof(binary_name));
-            already = find_loaded_class(env, loader, binary_name);
+            already = find_loaded_class(env, target_loader, binary_name);
             if (already != NULL) {
                 env->DeleteLocalRef(already);
                 free(buffer);
@@ -391,18 +638,17 @@ static int define_payload(JNIEnv *env, jobject loader) {
         }
         env->DeleteLocalRef(defined);
 
-        if ((index + 1) % 100 == 0 || index + 1 == kPayloadClassCount) {
-            log_message("INFO", "defined %u/%u classes", index + 1,
-                    (unsigned)kPayloadClassCount);
-        }
     }
 
+    if (protection_domain != NULL) env->DeleteLocalRef(protection_domain);
+    env->DeleteLocalRef(system_loader);
     if (failures != 0) {
         log_message("ERROR", "payload definition failed after %u classes", index);
         free_retained_classes();
         return 0;
     }
-    log_message("INFO", "all %u payload classes defined", (unsigned)kPayloadClassCount);
+    log_message("INFO", "payload ready: %u classes (%u bootstrap defined, %u deferred for Mixin transform)",
+            (unsigned)kPayloadClassCount, (unsigned)kPayloadClassCount - deferred, deferred);
     return 1;
 }
 

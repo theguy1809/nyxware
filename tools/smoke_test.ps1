@@ -44,6 +44,8 @@ $classpath = @(
     (Join-Path $root 'lib\mc-srg.jar'),
     (Join-Path $root 'lib\forge-srg.jar'),
     (Join-Path $root 'lib\launchwrapper-1.12.jar'),
+    (Join-Path $root 'lib\gson-2.2.4.jar'),
+    (Join-Path $root 'lib\guava-17.0.jar'),
     (Join-Path $root 'lib\runtime\*')
 ) -join ';'
 
@@ -104,11 +106,18 @@ $payloadCount = @(Get-Content $manifest | Where-Object { $_.Trim() }).Count
 
 $checks = @(
     @{ Name = 'payload defined in LaunchClassLoader'; Text = $stdoutText; Pattern = 'payload defined: xyz\.nyxware\.inject\.ClientBootstrap' },
-    @{ Name = 'in-memory assets installed'; Text = $stdoutText; Pattern = 'in-memory resource handler installed \(8 assets\)' },
+    @{ Name = 'in-memory assets installed'; Text = $stdoutText; Pattern = 'in-memory resource handler installed \((\d+) assets\)' },
     @{ Name = 'asset served from memory'; Text = $stdoutText; Pattern = 'asset modules\.json bytes=[1-9][0-9]+' },
+    @{ Name = 'native class table readable'; Text = $stdoutText; Pattern = 'payloadClassNames=[1-9][0-9]+' },
+    @{ Name = 'native class bytes readable'; Text = $stdoutText; Pattern = 'payloadClassBytes=[1-9][0-9]+' },
+    @{ Name = 'mixin config visible to game loader'; Text = $stdoutText; Pattern = 'mixinClassAccess=.*clickgui\.mixins\.json' },
+    @{ Name = 'mixin class bytes prepared'; Text = $stdoutText; Pattern = 'mixin class bytes prepared: [1-9][0-9]*' },
+    @{ Name = 'mixin runtime booted and transformed EntityPlayerSP'; Text = $stdoutText; Pattern = 'mixinEntityPlayerSP=true' },
+    @{ Name = 'client self-mixin applied to Hooks'; Text = $stdoutText; Pattern = 'hooksMixed=true' },
+    @{ Name = 'client self-mixin applied to KillAuraModule'; Text = $stdoutText; Pattern = 'killAuraMixed=true' },
     @{ Name = 'selfDestruct returned'; Text = $stdoutText; Pattern = 'selfDestruct returned' },
-    @{ Name = "all $payloadCount classes defined"; Text = $logText; Pattern = "all $payloadCount payload classes defined" },
-    @{ Name = 'native methods registered'; Text = $logText; Pattern = 'NativeBridge\.signalUnload/isLoaded registered' },
+    @{ Name = "all $payloadCount payload classes retained"; Text = $logText; Pattern = "payload ready: $payloadCount classes \([1-9][0-9]* bootstrap defined, [1-9][0-9]* deferred for Mixin transform\)" },
+    @{ Name = 'native methods registered'; Text = $logText; Pattern = 'NativeBridge\.signalUnload/isLoaded/payloadClassBytes/payloadClassNames registered' },
     @{ Name = 'bootstrap init called'; Text = $logText; Pattern = 'ClientBootstrap\.init\(\) returned; payload is active' },
     @{ Name = 'self-destruct signalled'; Text = $logText; Pattern = 'self-destruct signalled from Java' },
     @{ Name = 'DLL unloaded cleanly'; Text = $logText; Pattern = 'worker exiting \(0\); unloading NyxwarePayload\.dll' }
